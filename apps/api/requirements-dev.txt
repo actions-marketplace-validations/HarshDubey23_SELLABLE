@@ -3,6 +3,6 @@
 #   pip freeze | grep -iE "^(pytest|httpx|ruff|mypy|playwright)"
 pytest==9.2.0
 httpx==0.29.0
-ruff==0.17.7
-mypy==2.4.1
+ruff==0.17.8
+mypy==2.5.0
 playwright==1.66.0
