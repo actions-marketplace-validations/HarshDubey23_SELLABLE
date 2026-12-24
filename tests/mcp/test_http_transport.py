@@ -143,7 +143,7 @@ def test_non_numeric_content_length_returns_bad_request(sandbox):
 
     headers, separator, body = bytes(response).partition(b"\r\n\r\n")
     assert separator
-    assert headers.split(b"\r\n", 1)[0].startswith(b"HTTP/1.1 400")
+    assert headers.split(b" ", 2)[1] == b"400"
     assert json.loads(body) == {"error": "bad body size"}
 
 
@@ -176,6 +176,15 @@ def test_landing_bundles_game_and_client_without_external_build(sandbox):
     assert "http://localhost:8765/mcp" in page
     assert "if (!" + str(sandbox).lower() + ")" in page
     assert "{{" not in page
+
+
+def test_store_check_route_refuses_bad_input_and_rations_each_client(sandbox):
+    ask = {"store": "localhost", "country": "US"}
+    status, _, body = sandbox.post(ask, path="/check")
+    assert status == 422 and "not a store address" in body
+    assert sandbox.post({**ask, "query": "x"}, path="/check")[0] == 400
+    assert [sandbox.post(ask, path="/check")[0] for _ in range(9)] == [422] * 8 + [429]
+    assert sandbox.post({}, path="/proof")[0] == 200   # the other tools keep their own allowance
 
 
 def test_spoofed_forwarded_for_does_not_escape_the_rate_limit(sandbox):
