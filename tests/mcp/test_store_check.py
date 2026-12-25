@@ -92,6 +92,19 @@ def test_healthy_store_passes_and_checkout_is_never_touched(shop, transports):
     assert contexts == [{"address_country": "GB"}] * 4
 
 
+def test_search_detail_pluralizes_product_and_variant_counts(shop):
+    shop([[_variant("a")]], {"a": (2000, "USD")})
+    one = sc.check("https://shop.example", "US")
+    search_one = next(c["detail"] for c in one["checks"] if c["name"] == "search")
+    assert search_one == "1 product, 1 variant with a price and stock state"
+
+    shop([[_variant("a")], [_variant("b", 500), _variant("c", 700)]],
+         {"a": (2000, "USD"), "b": (500, "USD"), "c": (700, "USD")})
+    many = sc.check("https://shop.example", "US")
+    search_many = next(c["detail"] for c in many["checks"] if c["name"] == "search")
+    assert search_many == "2 products, 3 variants with a price and stock state"
+
+
 @pytest.mark.parametrize("answer, expected", [
     ("Only sold in a set", "the cart refused it. The store said: Only sold in a set"),
     ((2500, "USD"), "search says in stock at 20.00 USD, the cart charges 25.00 USD"),
@@ -269,6 +282,8 @@ def test_website_rejects_other_payloads(payload):
 
 def test_money_uses_the_currency_minor_unit():
     assert [sc._money(1500, c) for c in ("USD", "JPY", "KWD")] == ["15.00 USD", "1500 JPY", "1.500 KWD"]
+    assert [sc._money(5000, c) for c in ("XOF", "UGX")] == ["5000 XOF", "5000 UGX"]
+    assert sc._money(5000, "IQD") == "5.000 IQD"
 
 
 def test_rate_limit_is_explained_in_plain_words(monkeypatch):
@@ -409,6 +424,24 @@ def test_rest_requests_carry_what_ucp_requires(monkeypatch):
     assert all(r.get_header("Ucp-agent") == f'profile="{sc.AGENT}"' for r in sent)
     keys = [r.get_header("Idempotency-key") for r in sent]
     assert keys[0] is None and len(set(keys[1:])) == 4
+
+
+def test_sold_out_cart_http_500_keeps_the_earlier_report(monkeypatch, capsys):
+    cart = {"id": "cart-a", "currency": "USD", "line_items": [
+        {"item": {"id": "a"}, "totals": [{"type": "subtotal", "amount": 2000}]}]}
+    _answers(monkeypatch, (200, PROFILE), (200, FOUND), (200, cart), (200, {}),
+             (500, {"message": "Sold-out cart crashed"}))
+    assert cli.main(["check", "shop.example"]) == 1
+    out = capsys.readouterr()
+    assert "Could not check" not in out.err
+    lines = out.out.splitlines()
+    assert any(line.split()[:2] == ["ok", "profile"] for line in lines)
+    assert any(line.split()[:2] == ["ok", "search"] for line in lines)
+    assert any(line.split()[:2] == ["ok", "cart"] and "Mug: 20.00 USD in search and in the cart" in line for line in lines)
+    [sold] = [line for line in lines if "sold-out" in line]
+    assert sold.split()[:2] == ["FAIL", "sold-out"]
+    assert "Mug (gone): search says sold out, the cart does not work: " in sold
+    assert "Sold-out cart crashed" in sold
 
 
 @pytest.mark.parametrize("status", [404, 500])

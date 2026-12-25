@@ -31,7 +31,15 @@ _recent: dict[tuple[str, str], tuple[float, dict | str]] = {}
 MAX_BYTES = 5_000_000
 MAX_RETRY_AFTER_S = 10
 _wait_on_429: ContextVar[bool] = ContextVar("wait_on_429", default=True)
-MINOR_DIGITS = {"JPY": 0, "KRW": 0, "VND": 0, "CLP": 0, "ISK": 0, "KWD": 3, "BHD": 3, "OMR": 3, "JOD": 3, "TND": 3}
+MINOR_DIGITS = {
+    # ISO 4217 currencies with zero minor units.
+    **dict.fromkeys(
+        ("BIF", "CLP", "DJF", "GNF", "ISK", "JPY", "KMF", "KRW", "PYG", "RWF", "UGX", "UYI", "VND", "VUV", "XAF", "XOF", "XPF"),
+        0,
+    ),
+    # ISO 4217 currencies with three minor units.
+    **dict.fromkeys(("BHD", "IQD", "JOD", "KWD", "LYD", "OMR", "TND"), 3),
+}
 
 
 HOST = re.compile(r"^[a-z0-9.-]+\.[a-z]{2,}", re.I)
@@ -253,7 +261,13 @@ def _walk(host: str, country: str, query: str, public: bool) -> dict:
         hint = "" if public else "; pass --query with something the store sells"
         raise CannotCheck(f"search for {_text(query)!r} found nothing{hint}")
     variants = [(p, v) for p in products for v in p["variants"]]
-    note("search", "ok", f"{len(products)} products, {len(variants)} variants with a price and stock state")
+    n_products, n_variants = len(products), len(variants)
+    note(
+        "search",
+        "ok",
+        f"{n_products} product{'s' * (n_products != 1)}, "
+        f"{n_variants} variant{'s' * (n_variants != 1)} with a price and stock state",
+    )
 
     # One variant per product, so a single odd product cannot decide the result.
     for_sale = list({p["id"]: (p, v) for p, v in reversed(variants) if v["availability"]["available"]}.values())[::-1]
@@ -288,7 +302,11 @@ def _walk(host: str, country: str, query: str, public: bool) -> dict:
     else:
         product, variant = sold_out
         name = f"{_text(product['title'])} ({_text(variant['title'])})"
-        _, line = _add_to_cart(service, variant["id"], context)
+        try:
+            _, line = _add_to_cart(service, variant["id"], context)
+        except Broken as exc:
+            note("sold-out", "fail", f"{name}: search says sold out, the cart does not work: {exc}")
+            return done()
         if line is None:
             note("sold-out", "ok", f"{name}: the cart refuses it, as search says")
         else:
