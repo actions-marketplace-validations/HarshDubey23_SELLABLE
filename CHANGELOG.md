@@ -9,9 +9,35 @@ on PyPI as `sellable-mcp`.
 ## [Unreleased]
 
 ### Added
+- `sellable-mcp catalog search --cursor` prints the next page of results. An invalid cursor exits with code 1 (#275, by [haseeb786-code](https://github.com/haseeb786-code)).
+
+### Fixed
+- The MCP server answers with an error when a request's `params` is not an object or its tool name is not text. Such a request used to end the session (#96, by [SaltGardenia](https://github.com/SaltGardenia)).
+- The MCP server answers with a parse error when a message is not UTF-8 or is nested too deeply. It used to stop over stdio (#276) and drop the connection over HTTP (#277, both by [SaltGardenia](https://github.com/SaltGardenia)).
+- The HTTP server answers a request with a very long number, or with a list as the `params` of a tool call, instead of dropping the connection. A very long number no longer stops the stdio server either (#312).
+- The sandbox uses the default budget or time limit when the one in the mission URL is infinite. It used to drop the connection (#97, by [SaltGardenia](https://github.com/SaltGardenia)).
+- `sellable-mcp serve --http` gives a clear error for a port it cannot use, also when the port comes from `PORT`. It used to print a traceback (#270, by [SaltGardenia](https://github.com/SaltGardenia)).
+- The setup page shows an `http://` address when you open it through localhost or an IP address (#279, by [SaltGardenia](https://github.com/SaltGardenia)).
+- A damaged missions file ends a CLI command with exit code 2 and one line that names the file, instead of a traceback (#272, by [SaltGardenia](https://github.com/SaltGardenia)).
+- The merchant setup explains in one line why the Shopify CLI failed or timed out, and leaves out tokens (#286, by [SaltGardenia](https://github.com/SaltGardenia)).
+- `sellable-mcp catalog search` exits with code 1 when the category does not exist (#274, by [haseeb786-code](https://github.com/haseeb786-code)).
+- A catalog search for text without any English letters or digits, such as Hindi, finds nothing. It used to return the whole catalog (#267, by [Thisismeyassine](https://github.com/Thisismeyassine)).
+- Catalog search ignores filler words such as "for" and "the" next to other words (#268, by [Thisismeyassine](https://github.com/Thisismeyassine)).
+- Two pairs of demo products no longer share a name (#287, by [SaltGardenia](https://github.com/SaltGardenia)).
+
+## [2.5.1] - 2026-12-26
+
+### Added
 - `sellable-mcp check --markdown` prints the result as a Markdown table, and the example workflow shows it on the GitHub Actions run's summary page (#256, by [ysfce](https://github.com/ysfce)).
 - Filter catalog searches by maximum price and list the orders of a single mission from the CLI (#131, by [Anshieee](https://github.com/Anshieee)).
 - `python -m mcp_server` starts the server and runs every CLI command, for when `sellable-mcp` is not on PATH (#110, by [Nandanaaaah](https://github.com/Nandanaaaah)).
+
+### Fixed
+- The store check shows prices in 14 more currencies with the right number of decimals, including the CFA francs, the Ugandan shilling and the Iraqi dinar (#280, by [jay23606](https://github.com/jay23606)).
+- The store check keeps its report when a store's cart crashes on a sold-out item. That is now reported as a problem with the store (#281, by [jay23606](https://github.com/jay23606)).
+- The store check says "1 product" and "1 variant" instead of "1 products" and "1 variants" (#283, by [haseeb786-code](https://github.com/haseeb786-code)).
+- `mission new` no longer repeats a category in the signed mission when `--category` or `--forbid` names it twice (#273, by [haseeb786-code](https://github.com/haseeb786-code) and [saftman](https://github.com/saftman)).
+- A `SELLABLE_HOME` that starts with `~` points to your home folder. It used to create a folder named `~` (#271, by [haseeb786-code](https://github.com/haseeb786-code)).
 
 ### Security
 - `sellable-mcp serve --http` without a token accepted requests from any website. If your browser let a page reach local servers, that page could read your missions and place simulated orders in them. The server now answers only programs and pages on your own computer. If you connect a web page from another address, list it in `SELLABLE_ALLOWED_ORIGINS`. Servers with a token, the sandbox and desktop clients are not affected.
@@ -182,7 +208,8 @@ packaging and maintenance tooling around it.
 - Live-LLM prompt-injection benchmark (`eval/llm_injection/`): 864 episodes,
   three models, results reproducible from the committed episodes.
 
-[Unreleased]: https://github.com/HarshDubey23/SELLABLE/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/HarshDubey23/SELLABLE/compare/v2.5.1...HEAD
+[2.5.1]: https://github.com/HarshDubey23/SELLABLE/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/HarshDubey23/SELLABLE/compare/v2.4.0...v2.5.0
 [2.4.0]: https://github.com/HarshDubey23/SELLABLE/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/HarshDubey23/SELLABLE/compare/v2.2.0...v2.3.0
