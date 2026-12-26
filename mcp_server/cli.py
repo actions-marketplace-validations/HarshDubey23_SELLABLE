@@ -109,7 +109,7 @@ def _client_config(client: str | None) -> dict:
         # client, so point it at this interpreter, which already has the package.
         server = {"command": sys.executable, "args": ["-m", "mcp_server.server"]}
     if home := os.environ.get("SELLABLE_HOME"):
-        server["env"] = {"SELLABLE_HOME": str(Path(home).absolute())}
+        server["env"] = {"SELLABLE_HOME": str(Path(home).expanduser().absolute())}
     if client == "vscode":  # VS Code's .vscode/mcp.json uses "servers" and an explicit type
         return {"servers": {"sellable": {"type": "stdio", **server}}}
     return {"mcpServers": {"sellable": server}}
@@ -221,8 +221,10 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     if a.cmd == "mission" and a.action == "new":
         # Refuse missions that could never buy anything instead of signing them.
         from apps.api.products import CATALOG
+        categories = list(dict.fromkeys(a.category))
+        forbidden = list(dict.fromkeys(a.forbid))
         known = sorted({p["category"] for p in CATALOG.values()})
-        unknown = sorted(set(a.category + a.forbid) - set(known))
+        unknown = sorted(set(categories + forbidden) - set(known))
         if unknown:
             ap.error(f"unknown category {', '.join(unknown)}; choose from: {', '.join(known)}")
         if not math.isfinite(a.budget) or round(a.budget * 100) < 1:
