@@ -13,7 +13,7 @@
     sellable-mcp orders get <order_id>
     sellable-mcp audit verify
     sellable-mcp audit log [--limit 20] [--mission <id>]
-    sellable-mcp config [--client claude|cursor|vscode|windsurf]   # MCP client config snippet
+    sellable-mcp config [--client claude|cursor|vscode|windsurf|gemini|codex|goose|zed|cline]   # MCP client config snippet
     sellable-mcp demo            # offline run: one proposal approved, one rejected, audit verified
     sellable-mcp --version       # prints the installed version
 """
@@ -23,6 +23,7 @@ import argparse
 import json
 import math
 import os
+import platform
 import shutil
 import sys
 import time
@@ -55,6 +56,11 @@ def _audit_limit(value: str) -> int:
         raise argparse.ArgumentTypeError(
             f"--limit must be 0 (all) or a positive number, got {n}")
     return n
+
+
+def _country_code(value: str) -> str:
+    """argparse type for country codes: ignore pasted surrounding whitespace."""
+    return value.strip().upper()
 
 
 def _print(obj) -> None:
@@ -114,6 +120,10 @@ def _client_config(client: str | None) -> dict:
         server["env"] = {"SELLABLE_HOME": str(Path(home).expanduser().absolute())}
     if client == "vscode":  # VS Code's .vscode/mcp.json uses "servers" and an explicit type
         return {"servers": {"sellable": {"type": "stdio", **server}}}
+    if client == "zed":
+        return {"context_servers": {"sellable": server}}
+    if client == "cline" and not server["args"]:
+        del server["args"]
     return {"mcpServers": {"sellable": server}}
 
 
@@ -155,7 +165,7 @@ def _run(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     ck = command(sub, "check", "shop a live store the way an AI agent does, and stop before checkout")
     ck.add_argument("store", help="store address, for example www.allbirds.com")
-    ck.add_argument("--country", type=str.upper, default="US", help="where the buyer is (two-letter code, default US)")
+    ck.add_argument("--country", type=_country_code, default="US", help="where the buyer is (two-letter code, default US)")
     ck.add_argument("--query", default="", help="search words (default: whatever the store lists first)")
     output = ck.add_mutually_exclusive_group()
     output.add_argument("--json", action="store_true", help="print the result as JSON")
@@ -197,10 +207,11 @@ def _run(argv: list[str]) -> int:
     al.add_argument("--limit", type=_audit_limit, default=20, help="last N events (default 20, 0 for all)")
     al.add_argument("--mission", help="show only events for this mission ID")
     command(sub, "config", "print a client configuration snippet").add_argument(
-        "--client", choices=["claude", "cursor", "vscode", "windsurf"],
+        "--client", choices=["claude", "cursor", "vscode", "windsurf", "gemini", "codex", "goose", "zed", "cline"],
         help="choose the target MCP client")
     command(sub, "demo", "offline run in a throwaway directory: two simulated proposals, "
             "one approved and one rejected, audit verified")
+    command(sub, "doctor", "diagnose the local MCP installation")
     a = ap.parse_args(argv)
 
     if a.cmd == "check":
@@ -218,8 +229,116 @@ def _run(argv: list[str]) -> int:
     if a.cmd == "demo":
         from mcp_server.demo import main as demo_main
         return demo_main()
+    if a.cmd == "doctor":
+        return _doctor()
     with store.locked():
         return _local(ap, a)
+
+
+def _doctor() -> int:
+    """Diagnose the local MCP installation. Read-only; never prints secrets."""
+    import importlib.metadata
+
+    failures = 0
+    print("SELLABLE MCP Doctor")
+    print("===================")
+    print()
+
+    # Check 1: Python version
+    print(f"[PASS] Python version: {platform.python_version()}")
+
+    # Check 2: Package version
+    version = None
+    try:
+        version = importlib.metadata.version("sellable-mcp")
+    except importlib.metadata.PackageNotFoundError:
+        try:
+            from mcp_server.server import SERVER_INFO
+            version = SERVER_INFO.get("version")
+        except Exception:
+            version = None
+    except Exception:
+        version = None
+    if version:
+        print(f"[PASS] Package version: {version}")
+    else:
+        print("[FAIL] Package version: unavailable")
+        failures += 1
+
+    # Check 3: SELLABLE_HOME
+    home = None
+    home_ok = False
+    try:
+        home = store.home()
+        home_ok = home.exists() and home.is_dir()
+    except Exception:
+        try:
+            home = Path(os.environ.get("SELLABLE_HOME") or (Path.home() / ".sellable")).expanduser()
+        except Exception:
+            home = None
+        home_ok = bool(home) and home.exists() and home.is_dir()
+    if home_ok:
+        print(f"[PASS] SELLABLE_HOME: {home}")
+        probe = home / ".doctor-write-probe"
+        writable = False
+        try:
+            probe.write_text("probe", encoding="utf-8")
+            probe.unlink()
+            writable = True
+        except OSError:
+            writable = False
+        if writable:
+            print("[PASS] SELLABLE_HOME is writable")
+        else:
+            print("[FAIL] SELLABLE_HOME is not writable")
+            failures += 1
+    else:
+        print(f"[FAIL] SELLABLE_HOME: {home} (does not exist or is not a directory)")
+        failures += 1
+        print("[FAIL] SELLABLE_HOME is not writable")
+        failures += 1
+
+    # Check 4: Signing key (existence only, never contents)
+    key = None
+    try:
+        key = store.key(create=False)
+    except Exception:
+        key = None
+    if key is not None:
+        print("[PASS] Signing key exists")
+    else:
+        print("[FAIL] Signing key missing")
+        failures += 1
+
+    # Check 5: Active missions
+    try:
+        from mcp_server.server import tool_list_missions
+
+        missions = tool_list_missions().get("missions", [])
+        active = sum(1 for m in missions if m.get("status") == "active")
+        print(f"[PASS] Active missions: {active}")
+    except Exception:
+        print("[FAIL] Active missions: store damaged or unreadable")
+        failures += 1
+
+    # Check 6: Audit verification
+    try:
+        report = store.verify_audit()
+        if report.get("ok"):
+            print("[PASS] Audit verification passed")
+        else:
+            print("[FAIL] Audit verification failed")
+            failures += 1
+    except Exception:
+        print("[FAIL] Audit verification failed")
+        failures += 1
+
+    print()
+    if failures == 0:
+        print("Overall status: HEALTHY")
+        return 0
+    print("Overall status: UNHEALTHY")
+    return 1
 
 
 def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
@@ -229,23 +348,30 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
         from apps.api.products import CATALOG
         known = sorted({p["category"] for p in CATALOG.values()})
         by_casefold = {k.casefold(): k for k in known}
-        unknown = sorted({c for c in (a.category + a.forbid) if c.casefold() not in by_casefold})
+        requested_categories = [c.strip() for c in a.category]
+        requested_forbidden = [c.strip() for c in a.forbid]
+        unknown = sorted({c for c in (requested_categories + requested_forbidden)
+                          if c.casefold() not in by_casefold})
         if unknown:
             ap.error(f"unknown category {', '.join(unknown)}; choose from: {', '.join(known)}")
-        categories = list(dict.fromkeys(by_casefold[c.casefold()] for c in a.category))
-        forbidden = list(dict.fromkeys(by_casefold[c.casefold()] for c in a.forbid))
+        categories = list(dict.fromkeys(by_casefold[c.casefold()] for c in requested_categories))
+        forbidden = list(dict.fromkeys(by_casefold[c.casefold()] for c in requested_forbidden))
         overlap = [c for c in categories if c in set(forbidden)]
         if overlap:
             verb = "is" if len(overlap) == 1 else "are"
             ap.error(f"{', '.join(overlap)} {verb} both allowed and forbidden")
-        if not math.isfinite(a.budget) or round(a.budget * 100) < 1:
+        paise = a.budget * 100
+        if not math.isfinite(paise) or round(paise) < 1:
             ap.error("--budget must be a positive number of rupees")
-        if not math.isfinite(a.hours) or a.hours <= 0:
+        if not math.isfinite(a.hours * 3600) or a.hours <= 0:
             ap.error("--hours must be a positive number")
+        if a.hours * 3600 < 1:
+            ap.error("--hours must be at least 1 second (1/3600 hour)")
         from mcp_server.server import _inr
-        budget_paise = round(a.budget * 100)
+        budget_paise = round(paise)
         amount = _inr(budget_paise).removesuffix(".00")
-        intent = a.intent or f"Buy {', '.join(categories)} items within {amount}"
+        intent = (a.intent if a.intent and a.intent.strip() else
+                  f"Buy {', '.join(categories)} items within {amount}")
         rec = store.new_mission(intent=intent, budget_paise=budget_paise,
                                 allowed=categories, forbidden=forbidden, hours=a.hours)
         _print({k: rec[k] for k in ("mission_id", "intent", "budget_paise", "allowed_categories",
@@ -254,23 +380,28 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     elif a.cmd == "mission" and a.action == "list":
         from mcp_server.server import tool_list_missions
         _print(tool_list_missions())
+    elif a.cmd == "mission" and a.action in ("revoke", "inspect") and not a.mission_id.strip():
+        print("mission id is required", file=sys.stderr)
+        return 2
     elif a.cmd == "mission" and a.action == "revoke":
+        mid = a.mission_id.strip()
         ms = store.missions()
-        if a.mission_id not in ms:
-            print(f"unknown mission {a.mission_id}", file=sys.stderr)
+        if mid not in ms:
+            print(f"unknown mission {mid}", file=sys.stderr)
             return 1
         store.audit_entries()
-        if ms[a.mission_id].get("revoked"):
-            print(f"already revoked {a.mission_id}")
+        if ms[mid].get("revoked"):
+            print(f"already revoked {mid}")
             return 0
-        ms[a.mission_id]["revoked"] = True
+        ms[mid]["revoked"] = True
         store.save_missions(ms)
-        store.append_audit({"type": "MISSION_REVOKED", "mission_id": a.mission_id, "by": "user-cli"})
-        print(f"revoked {a.mission_id}")
+        store.append_audit({"type": "MISSION_REVOKED", "mission_id": mid, "by": "user-cli"})
+        print(f"revoked {mid}")
     elif a.cmd == "mission" and a.action == "inspect":
-        res = _inspect(a.mission_id)
+        mid = a.mission_id.strip()
+        res = _inspect(mid)
         if res is None:
-            print(f"unknown mission {a.mission_id}", file=sys.stderr)
+            print(f"unknown mission {mid}", file=sys.stderr)
             return 1
         _print(res)
     elif a.cmd == "catalog" and a.action == "categories":
@@ -287,13 +418,16 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
         return 1 if ("valid_categories" in res or "error" in res) else 0
     elif a.cmd == "catalog" and a.action == "get":
         from mcp_server.server import tool_get_product
-        res = tool_get_product(a.sku)
+        res = tool_get_product(a.sku) if a.sku.strip() else {"error": "sku is required"}
         _print(res)
         return 1 if "error" in res else 0
     elif a.cmd == "orders":
         if a.action == "get":
             if a.mission is not None:
                 ap.error("--mission filters the orders list and cannot be used with get")
+            if not a.order_id.strip():
+                _print({"error": "order id is required"})
+                return 1
             from mcp_server.server import tool_get_order
             res = tool_get_order(a.order_id)
             _print(res)
@@ -306,6 +440,8 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
                 ap.error("--mission requires a non-empty mission ID")
             _print(tool_list_orders(mission_id=a.mission))
     elif a.cmd == "audit" and a.action == "log":
+        if a.mission is not None and not a.mission.strip():
+            ap.error("--mission requires a non-empty mission ID")
         entries, report = store.inspect_audit()
         _print(_audit_rows(entries, a.limit, a.mission))
         if not report["ok"]:
@@ -318,10 +454,31 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
         return 0 if res["ok"] else 2
     elif a.cmd == "config":
         config = _client_config(a.client)
-        _print(config)
+        print(_render_client_config(a.client)) if a.client in {"codex", "goose"} else _print(config)
         if a.client == "vscode":
             payload = json.dumps({"name": "sellable", **config["servers"]["sellable"]})
             # Keep apostrophes inside JSON so the entire argument can be single-quoted.
             payload = payload.replace("'", "\\u0027")
             print(f"code --add-mcp '{payload}'", file=sys.stderr)
     return 0
+
+
+def _render_client_config(client: str) -> str:
+    # Codex reads TOML and Goose reads YAML. Build both from the same
+    # server entry as the JSON clients so the formats cannot drift.
+    server = _client_config(client)["mcpServers"]["sellable"]
+    command = json.dumps(server["command"])
+    args = json.dumps(server["args"])
+    env = server.get("env", {})
+    if client == "codex":
+        lines = ["[mcp_servers.sellable]", f"command = {command}", f"args = {args}"]
+        if env:
+            lines.append("")
+            lines.append("[mcp_servers.sellable.env]")
+            lines.extend(f"{key} = {json.dumps(value)}" for key, value in env.items())
+        return "\n".join(lines)
+    lines = ["extensions:", "  sellable:", "    name: sellable", f"    cmd: {command}", f"    args: {args}", "    type: stdio", "    enabled: true"]
+    if env:
+        lines.append("    envs:")
+        lines.extend(f"      {key}: {json.dumps(value)}" for key, value in env.items())
+    return "\n".join(lines)
