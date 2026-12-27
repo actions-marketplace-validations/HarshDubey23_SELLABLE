@@ -8,6 +8,7 @@
     sellable-mcp mission inspect <mission_id>
     sellable-mcp catalog search [--query "..."] [--category books] [--max-price 500] [--limit 8]
     sellable-mcp catalog get <sku>
+    sellable-mcp catalog categories
     sellable-mcp orders [--mission <id>]
     sellable-mcp audit verify
     sellable-mcp audit log [--limit 20] [--mission <id>]
@@ -174,6 +175,7 @@ def _run(argv: list[str]) -> int:
     inspect.add_argument("mission_id", help="ID of the mission to inspect")
     catalog = command(sub, "catalog", "browse the product catalog")
     c = catalog.add_subparsers(dest="action", required=True)
+    command(c, "categories", "list categories and product counts")
     cs = command(c, "search", "find products by keyword or category")
     cs.add_argument("--query", default="", help="keywords to search for")
     cs.add_argument("--category", help="restrict results to one product category")
@@ -261,6 +263,9 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
             print(f"unknown mission {a.mission_id}")
             return 1
         _print(res)
+    elif a.cmd == "catalog" and a.action == "categories":
+        from mcp_server.server import tool_list_categories
+        _print(tool_list_categories())
     elif a.cmd == "catalog" and a.action == "search":
         from mcp_server.server import tool_search_catalog
         if a.max_price is not None and (not math.isfinite(a.max_price) or a.max_price < 0):

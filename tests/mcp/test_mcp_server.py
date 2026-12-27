@@ -907,6 +907,18 @@ def test_an_order_waits_while_another_process_holds_the_store(setup, monkeypatch
     assert json.loads(c.p.stdout.readline())["result"]["structuredContent"]["status"] == "PAID"
 
 
+def test_cli_catalog_categories_matches_tool(tmp_path):
+    from mcp_server.server import tool_list_categories
+
+    result = cli(tmp_path, "catalog", "categories")
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == tool_list_categories()
+
+    help_result = cli(tmp_path, "catalog", "--help")
+    assert help_result.returncode == 0
+    assert "list categories and product counts" in help_result.stdout
+
+
 @pytest.mark.parametrize("price", ["0", "500", "499.50"])
 def test_cli_catalog_price_matches_tool(tmp_path, price):
     result = cli(tmp_path, "catalog", "search", "--max-price", price, "--limit", "3")
