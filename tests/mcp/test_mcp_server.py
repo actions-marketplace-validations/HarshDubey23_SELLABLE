@@ -429,6 +429,32 @@ def test_revoked_mission_is_refused(setup):
     assert again["decision"] == "REJECT"
 
 
+def test_cli_mission_revoke_is_idempotent(setup):
+    c, mid, home = setup
+    first = cli(home, "mission", "revoke", mid)
+    assert first.returncode == 0 and first.stdout.strip() == f"revoked {mid}"
+    audit = home / "audit.jsonl"
+    missions = home / "missions.json"
+    before = audit.read_bytes(), missions.read_bytes()
+
+    second = cli(home, "mission", "revoke", mid)
+    assert second.returncode == 0
+    entries = [json.loads(line)["body"] for line in audit.read_text(encoding="utf-8").splitlines()]
+    assert sum(e["type"] == "MISSION_REVOKED" and e["mission_id"] == mid for e in entries) == 1
+    assert second.stdout.strip() == f"already revoked {mid}"
+    assert (audit.read_bytes(), missions.read_bytes()) == before
+    assert c.tool("verify_audit_log")["ok"] is True
+    assert json.loads(cli(home, "mission", "inspect", mid).stdout)["status"] == "REVOKED"
+
+
+@pytest.mark.parametrize("action", ["revoke", "inspect"])
+def test_cli_unknown_mission_reports_to_stderr(tmp_path, action):
+    result = cli(tmp_path, "mission", action, "m_fake")
+    assert result.returncode == 1
+    assert result.stdout == ""
+    assert result.stderr.strip() == "unknown mission m_fake"
+
+
 def test_audit_chain_detects_tampering(setup):
     c, mid, home = setup
     ok = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
@@ -634,7 +660,8 @@ def test_cli_mission_inspect(setup):
     assert cli(home, "mission", "revoke", mid).returncode == 0
     assert json.loads(cli(home, "mission", "inspect", mid).stdout)["status"] == "REVOKED"
     unknown = cli(home, "mission", "inspect", "m_fake")
-    assert unknown.returncode == 1 and "unknown mission" in unknown.stdout
+    assert unknown.returncode == 1 and "unknown mission" in unknown.stderr
+    assert unknown.stdout == ""
 
 
 def test_cli_audit_log(setup):
@@ -735,6 +762,13 @@ def test_cli_config_with_uv_uses_uvx(monkeypatch):
     (["--budget", "2000", "--category", "toyz"], "unknown category toyz"),
     (["--budget", "2000", "--category", "books", "--forbid", "electronic"],
      "unknown category electronic"),
+    (["--budget", "1000", "--category", "books", "--forbid", "books"],
+     "books is both allowed and forbidden"),
+    (["--budget", "1000", "--category", "Books", "--forbid", "books"],
+     "books is both allowed and forbidden"),
+    (["--budget", "1000", "--category", "books", "--category", "stationery",
+      "--forbid", "books", "--forbid", "stationery"],
+     "books, stationery are both allowed and forbidden"),
     (["--budget", "-500", "--category", "books"], "--budget must be"),
     (["--budget", "0", "--category", "books"], "--budget must be"),
     (["--budget", "0.001", "--category", "books"], "--budget must be"),

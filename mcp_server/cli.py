@@ -231,6 +231,10 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
             ap.error(f"unknown category {', '.join(unknown)}; choose from: {', '.join(known)}")
         categories = list(dict.fromkeys(by_casefold[c.casefold()] for c in a.category))
         forbidden = list(dict.fromkeys(by_casefold[c.casefold()] for c in a.forbid))
+        overlap = [c for c in categories if c in set(forbidden)]
+        if overlap:
+            verb = "is" if len(overlap) == 1 else "are"
+            ap.error(f"{', '.join(overlap)} {verb} both allowed and forbidden")
         if not math.isfinite(a.budget) or round(a.budget * 100) < 1:
             ap.error("--budget must be a positive number of rupees")
         if not math.isfinite(a.hours) or a.hours <= 0:
@@ -250,9 +254,12 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     elif a.cmd == "mission" and a.action == "revoke":
         ms = store.missions()
         if a.mission_id not in ms:
-            print(f"unknown mission {a.mission_id}")
+            print(f"unknown mission {a.mission_id}", file=sys.stderr)
             return 1
         store.audit_entries()
+        if ms[a.mission_id].get("revoked"):
+            print(f"already revoked {a.mission_id}")
+            return 0
         ms[a.mission_id]["revoked"] = True
         store.save_missions(ms)
         store.append_audit({"type": "MISSION_REVOKED", "mission_id": a.mission_id, "by": "user-cli"})
@@ -260,7 +267,7 @@ def _local(ap: argparse.ArgumentParser, a: argparse.Namespace) -> int:
     elif a.cmd == "mission" and a.action == "inspect":
         res = _inspect(a.mission_id)
         if res is None:
-            print(f"unknown mission {a.mission_id}")
+            print(f"unknown mission {a.mission_id}", file=sys.stderr)
             return 1
         _print(res)
     elif a.cmd == "catalog" and a.action == "categories":
