@@ -63,6 +63,11 @@ def _country_code(value: str) -> str:
     return value.strip().upper()
 
 
+def _client_name(value: str) -> str:
+    """argparse type for --client: the names are shown in lower case, but any case works."""
+    return value.strip().lower()
+
+
 def _print(obj) -> None:
     print(json.dumps(obj, indent=2, ensure_ascii=False))
 
@@ -197,17 +202,19 @@ def _run(argv: list[str]) -> int:
     product = command(c, "get", "show details for one product")
     product.add_argument("sku", help="product code from a catalog search")
     orders = command(sub, "orders", "list simulated orders")
-    orders.add_argument("--mission", help="return the list_orders JSON object for this mission instead of the full array")
+    orders.add_argument("--mission", type=str.strip,
+                        help="return the list_orders JSON object for this mission instead of the full array")
     order = command(orders.add_subparsers(dest="action"), "get", "show one simulated order by ID")
-    order.add_argument("order_id", help="order ID from the orders list")
+    order.add_argument("order_id", type=str.strip, help="order ID from the orders list")
     audit = command(sub, "audit", "inspect the audit log and check its integrity")
     au = audit.add_subparsers(dest="action", required=True)
     command(au, "verify", "verify the audit log chain")
     al = command(au, "log", "show recent audit events, oldest first")
     al.add_argument("--limit", type=_audit_limit, default=20, help="last N events (default 20, 0 for all)")
-    al.add_argument("--mission", help="show only events for this mission ID")
+    al.add_argument("--mission", type=str.strip, help="show only events for this mission ID")
     command(sub, "config", "print a client configuration snippet").add_argument(
-        "--client", choices=["claude", "cursor", "vscode", "windsurf", "gemini", "codex", "goose", "zed", "cline"],
+        "--client", type=_client_name,
+        choices=["claude", "cursor", "vscode", "windsurf", "gemini", "codex", "goose", "zed", "cline"],
         help="choose the target MCP client")
     command(sub, "demo", "offline run in a throwaway directory: two simulated proposals, "
             "one approved and one rejected, audit verified")

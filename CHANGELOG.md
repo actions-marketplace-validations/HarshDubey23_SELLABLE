@@ -12,6 +12,26 @@ on PyPI as `sellable-mcp`.
 - `examples/anthropic_tools_agent.py`: SELLABLE's MCP tools in a manual tool-use loop on the
   Anthropic Messages API, with scripted tests that need no API key. The SDK is optional.
 - `sellable-mcp catalog search --cursor` prints the next page of results. An invalid cursor exits with code 1 (#275, by [haseeb786-code](https://github.com/haseeb786-code)).
+- `sellable-mcp config --client` prints ready-made settings for Gemini CLI, Codex CLI and Goose (#140, by [zaiduuxd](https://github.com/zaiduuxd)).
+- `sellable-mcp config --client` also supports Zed and Cline (#158, by [priyanshusharan-cmd](https://github.com/priyanshusharan-cmd)).
+- `sellable-mcp config --client vscode` prints a `code --add-mcp` command you can copy. It goes to stderr, so stdout is still only JSON (#139, by [Thisismeyassine](https://github.com/Thisismeyassine)).
+- `sellable-mcp doctor` checks your installation: the package version, `SELLABLE_HOME`, the signing key, your missions and the audit log. It exits with code 1 when a check fails (#150, by [chintamahathi](https://github.com/chintamahathi)).
+- `sellable-mcp catalog categories` lists each category with its number of products (#328), and `sellable-mcp orders get <order_id>` shows a single simulated order (#329, both by [leofratu](https://github.com/leofratu)).
+- `sellable-merchant` imports a CSV with prices in rupees in a `price_inr` column. A file that has both `price_inr` and `price_paise` is refused (#285, by [haseeb786-code](https://github.com/haseeb786-code)).
+- A `shop-within-mission` prompt that guides an agent from picking a mission to placing the order, with an optional goal and mission ID (#135, by [Meenu55](https://github.com/Meenu55)).
+- Human-readable titles for all MCP tools (#102, by [Meenu55](https://github.com/Meenu55)).
+- The Python and TypeScript clients can propose a basket with several items in one call. They also gain methods for reading a product, an order, the categories and the policy (#108, by [Meenu55](https://github.com/Meenu55)).
+- A Google ADK example agent that shops through SELLABLE over stdio, with an offline test (#137, by [Meenu55](https://github.com/Meenu55)).
+- Merchant setup commands for bash and zsh (#115, by [zaiduuxd](https://github.com/zaiduuxd)).
+- A [guide to reading a store check report](docs/store-check-report-guide.md) (#321), a [record to fill in as evidence](docs/store-check-evidence-record.md) (#320) and a [support page](SUPPORT.md) (#319, all by [zaiduuxd](https://github.com/zaiduuxd)).
+- Ruff checks the whole repository, and pre-commit hooks run it together with the README check (#128, by [Meenu55](https://github.com/Meenu55)).
+
+### Changed
+- The HTTP server speaks HTTP/1.1, so a client can reuse one connection for several requests (#104, by [Meenu55](https://github.com/Meenu55)).
+- The server reads its version from the package, so the HTTP header and the setup page no longer show an old one. The documented install commands are up to date, and a test checks them (#113, by [Meenu55](https://github.com/Meenu55)).
+- The merchant review page names the order on each Approve and Deny button for screen readers, moves keyboard focus to the result and has clearer input borders (#126, by [Meenu55](https://github.com/Meenu55)).
+- Both Docker images run as a non-root user and have a health check. On Linux, a data folder that an older container created as root may need a new owner (#118, by [Meenu55](https://github.com/Meenu55)).
+- CI runs once per commit: only `main` runs on push, so a branch with a pull request no longer runs every job twice, and a new commit on a pull request cancels the older run of that pull request (#413, by [A2wkiller](https://github.com/A2wkiller)).
 
 ### Fixed
 - Chaos drills use Razorpay test mode only when real test keys are set (`razorpay_credentials_present()`), so the test suite's placeholder keys no longer send requests to api.razorpay.com. The chaos tests now fail if a drill looks up or connects to any host off this machine.
@@ -28,6 +48,31 @@ on PyPI as `sellable-mcp`.
 - A catalog search for text without any English letters or digits, such as Hindi, finds nothing. It used to return the whole catalog (#267, by [Thisismeyassine](https://github.com/Thisismeyassine)).
 - Catalog search ignores filler words such as "for" and "the" next to other words (#268, by [Thisismeyassine](https://github.com/Thisismeyassine)).
 - Two pairs of demo products no longer share a name (#287, by [SaltGardenia](https://github.com/SaltGardenia)).
+- `sellable-mcp serve --help` prints the options, and `--host`, `--port` or `--sandbox` without `--http` is an error. The server used to ignore them and start on stdio (#269, by [leofratu](https://github.com/leofratu)).
+- `mission new` accepts a category in any letter case and stores the catalog's spelling (#153, by [haseeb786-code](https://github.com/haseeb786-code)).
+- `mission new` accepts a category with spaces around it (#342, by [gracelei1001-beep](https://github.com/gracelei1001-beep)).
+- `mission new` refuses a category that is both allowed and forbidden (#129) and a lifetime shorter than one second (#327, both by [wanwujiehuyi-web](https://github.com/wanwujiehuyi-web)).
+- `mission new` refuses a budget or lifetime that is too large to convert, instead of printing a traceback (#351, by [kali-37](https://github.com/kali-37)).
+- `mission new` uses the default intent when `--intent` contains only spaces (#338), `audit log --mission` refuses a blank ID (#339) and `catalog get` says when the SKU is missing (#340, all by [Rewaskc02-lang](https://github.com/Rewaskc02-lang)).
+- `mission revoke` can be repeated safely and reports an unknown mission on stderr (#130, by [AryanCodes352](https://github.com/AryanCodes352)).
+- `mission inspect` and `mission revoke` ignore spaces around the mission ID (#354) and say when it is missing (#353, both by [jay23606](https://github.com/jay23606)).
+- `orders --mission` and `audit log --mission` exit with code 1 for a mission that does not exist. They used to print an empty list (#326, by [Meenu55](https://github.com/Meenu55)).
+- `orders get` says when the order ID is missing (#355), and `config --client` accepts a name in any letter case (#409, both by [A2wkiller](https://github.com/A2wkiller)).
+- A `SELLABLE_HOME` that points to a file is reported in one line instead of a traceback (#352, by [aaryankasaudhan91-dev](https://github.com/aaryankasaudhan91-dev)).
+- A folder in place of `audit.jsonl` or the `key` file is reported in one line instead of a traceback (#358, by [jay23606](https://github.com/jay23606)).
+- A store file that is valid JSON but not an object is reported by name instead of with a traceback (#357, by [chintamahathi](https://github.com/chintamahathi)).
+- A wrong token with a non-ASCII letter gets a 401 answer. The HTTP server used to drop the connection (#278, by [blazze-dev](https://github.com/blazze-dev)).
+- The Python and TypeScript clients include the server's own message when a request fails (#107, by [Meenu55](https://github.com/Meenu55)).
+- The store check accepts an address with a default port and says when an address contains a space (#330, by [Meenu55](https://github.com/Meenu55)).
+- The store check says that only http and https work when an address uses another scheme (#356, by [sri-ijan](https://github.com/sri-ijan)).
+- `check --country` accepts a code with spaces around it (#341, by [gracelei1001-beep](https://github.com/gracelei1001-beep)).
+- A shared store check link keeps its country when the code is in lower case or not in the list (#284, by [Aaqibhafeezkhan](https://github.com/Aaqibhafeezkhan)).
+- `sellable-merchant` matches categories in any letter case (#343, by [Rewaskc02-lang](https://github.com/Rewaskc02-lang)).
+- `sellable-merchant` gives a clear error for a port number that is out of range (#324, by [honeysharma2008](https://github.com/honeysharma2008)).
+- The screenshots in the package README also load on PyPI (#114, by [zaiduuxd](https://github.com/zaiduuxd)).
+
+### Security
+- `sellable-mcp serve --http` on an address other than `127.0.0.1` or `localhost` needs a token of at least 32 ASCII characters. If yours is shorter, create a new one with `openssl rand -hex 24` before you upgrade (#331, by [mourya-2007](https://github.com/mourya-2007)).
 
 ## [2.5.1] - 2026-12-26
 

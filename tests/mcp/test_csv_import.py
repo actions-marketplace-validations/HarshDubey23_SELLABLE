@@ -162,3 +162,76 @@ def test_local_import_csv_missing_price_mentions_price_inr(tmp_path: Path):
 
     with pytest.raises(ValueError, match=r"CSV is missing column: price_paise \(or price_inr\)"):
         local(csv_file)
+
+
+@pytest.mark.parametrize(("raw_price", "expected_paise"), [
+    ("1,299", 129900),
+    ("1,299.00", 129900),
+    ("1,29,999", 12999900),
+    ("1,29,999.50", 12999950),
+    ("129,999", 12999900),
+    ("₹1,299", 129900),
+    ("₹ 1,299.25", 129925),
+    ("₹10", 1000),
+    ("1299", 129900),
+    (".50", 50),
+    ("१२९९", 129900),
+])
+def test_local_import_csv_price_inr_accepts_rupee_and_valid_commas(
+    tmp_path: Path, raw_price: str, expected_paise: int
+):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text(
+        f'sku,name,category,price_inr,stock\nA1,Pen,office,"{raw_price}",3\n',
+        encoding="utf-8",
+    )
+
+    products = local(csv_file)
+
+    assert products["A1"]["price_paise"] == expected_paise
+
+
+@pytest.mark.parametrize("bad_price", [
+    "1,2",
+    "12,99",
+    "1,299,00",
+    "1,234,56",
+    "123,45,678",
+    ",1299",
+    "1299,",
+    "1,,299",
+    "0,500",
+    "₹0,299",
+    "01,299",
+    "0,00,500",
+    "0",
+    "-10",
+    "-1,299",
+    "₹-10",
+    "$1,299",
+    "",
+])
+def test_local_import_csv_price_inr_rejects_bad_commas_and_invalid_prices(
+    tmp_path: Path, bad_price: str
+):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text(
+        f'sku,name,category,price_inr,stock\nA1,Pen,office,"{bad_price}",3\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError):
+        local(csv_file)
+
+
+@pytest.mark.parametrize("bad_paise", ["1,500", "₹1500", "15.00"])
+def test_local_import_csv_price_paise_still_requires_digits_only(tmp_path: Path, bad_paise: str):
+    csv_file = tmp_path / "products.csv"
+    csv_file.write_text(
+        f'sku,name,category,price_paise,stock\nA1,Pen,office,"{bad_paise}",3\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="Invalid CSV row 2"):
+        local(csv_file)
+

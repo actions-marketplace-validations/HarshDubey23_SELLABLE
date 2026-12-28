@@ -5,24 +5,37 @@ from pathlib import Path
 import pytest
 
 from examples.merchant_check import AGENT, review, service
-from mcp_server.client import AsyncClient
+from mcp_server.client import AsyncClient, Client
 
 
+@pytest.mark.parametrize("client_cls", [Client, AsyncClient])
 @pytest.mark.parametrize("url", [
     "https://127.0.0.1:8795/mcp",
     "http://localhost:8795/mcp",
     "http://127.0.0.1:8795/other",
     "http://user@127.0.0.1:8795/mcp",
 ])
-def test_async_client_rejects_non_private_endpoints(url):
-    with pytest.raises(ValueError):
-        AsyncClient("token", url)
+def test_clients_reject_non_private_endpoints(client_cls, url):
+    with pytest.raises(ValueError) as exc_info:
+        client_cls("s3cret-token", url)
+    assert "s3cret-token" not in str(exc_info.value)
 
 
-@pytest.mark.parametrize("token", ["", "token\r\nInjected: yes", "token\n", "é"])
-def test_async_client_rejects_invalid_tokens(token):
-    with pytest.raises(ValueError):
-        AsyncClient(token)
+@pytest.mark.parametrize("client_cls", [Client, AsyncClient])
+@pytest.mark.parametrize("token", [
+    "",
+    "secret\r\nInjected: yes",
+    "secret\nline2",
+    "é",
+    "secret₹token",
+    "secret\x7ftoken",
+])
+def test_clients_reject_invalid_tokens_without_leaking(client_cls, token):
+    with pytest.raises(ValueError, match="Provide a private loopback merchant endpoint and an agent token") as exc_info:
+        client_cls(token, "http://127.0.0.1:1/mcp")
+    if token:
+        assert token not in str(exc_info.value)
+        assert "secret" not in str(exc_info.value)
 
 
 def test_async_basket_and_tool_helpers(tmp_path):
@@ -152,5 +165,87 @@ def test_json_rpc_errors_are_rejected(response, message):
         reader.feed_eof()
         with pytest.raises(RuntimeError, match=message):
             await client._response(reader, 1, False)
+
+    asyncio.run(run())
+
+
+def test_clients_raise_same_runtime_error_on_wrong_token(tmp_path):
+    catalog = Path(__file__).resolve().parents[2] / "examples" / "shop.csv"
+    bad_token = "wrong-agent-token-xyz"
+    with service(str(tmp_path), "csv", str(catalog)) as (url, _):
+        endpoint = url + "/mcp"
+        with pytest.raises(RuntimeError, match="^Merchant returned HTTP 401$") as sync_exc:
+            Client(bad_token, endpoint)
+        assert bad_token not in str(sync_exc.value)
+
+        with pytest.raises(RuntimeError, match="^Merchant returned HTTP 401$") as async_exc:
+            asyncio.run(AsyncClient(bad_token, endpoint).missions())
+        assert bad_token not in str(async_exc.value)
+def test_search_options_and_orders_by_mission(tmp_path):
+    catalog = Path(__file__).resolve().parents[2] / "examples" / "shop.csv"
+    with service(str(tmp_path), "csv", str(catalog)) as (url, sync_client):
+        assert {p["sku"] for p in sync_client.search(category="office")} == {"PAD-21", "INK-11"}
+        assert {p["sku"] for p in sync_client.search("", max_price_inr=300)} == {"PAD-21", "INK-11"}
+        assert len(sync_client.search("", max_results=1)) == 1
+        assert sync_client.search("notebook", None) == sync_client.search("notebook")
+        assert sync_client.search(category="no such category") == []
+
+        mission = sync_client.missions()[0]["mission_id"]
+        approval = sync_client.propose(mission, "PAD-21", 1)["approval_id"]
+        review(url, approval)
+        order = sync_client.place(approval)
+        assert [o["order_id"] for o in sync_client.orders(mission)] == [order["order_id"]]
+        assert sync_client.orders("M-UNKNOWN") == []
+        assert sync_client.orders() == sync_client.orders(mission)
+
+        async def run():
+            client = AsyncClient(AGENT, url + "/mcp")
+            assert {p["sku"] for p in await client.search(category="office")} == {"PAD-21", "INK-11"}
+            assert {p["sku"] for p in await client.search("", max_price_inr=300)} == {"PAD-21", "INK-11"}
+            assert len((await client.search_page("", max_results=1))["results"]) == 1
+            assert [o["order_id"] for o in await client.orders(mission)] == [order["order_id"]]
+            assert await client.orders("M-UNKNOWN") == []
+
+        asyncio.run(run())
+
+
+def test_search_and_orders_leave_out_arguments_that_were_not_passed():
+    async def run():
+        seen = []
+
+        async def handler(reader, writer):
+            try:
+                headers = await reader.readuntil(b"\r\n\r\n")
+                length = next(int(line.split(b":", 1)[1]) for line in headers.split(b"\r\n")
+                              if line.lower().startswith(b"content-length:"))
+                request = json.loads(await reader.readexactly(length))
+                if request["method"] == "tools/call":
+                    seen.append((request["params"]["name"], request["params"]["arguments"]))
+                result = {"structuredContent": {"results": [], "orders": []}}
+                body = (json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}).encode()
+                        if "id" in request else b"")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode()
+                             + b"\r\n\r\n" + body)
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        server = await asyncio.start_server(handler, "127.0.0.1", 0)
+        async with server:
+            port = server.sockets[0].getsockname()[1]
+            client = AsyncClient("token", f"http://127.0.0.1:{port}/mcp")
+            await client.search("pen")
+            await client.search("pen", category="office", max_price_inr=250, max_results=2)
+            await client.orders()
+            await client.orders("M-1")
+
+        assert seen == [
+            ("search_catalog", {"query": "pen"}),
+            ("search_catalog", {"query": "pen", "category": "office",
+                                "max_price_inr": 250, "max_results": 2}),
+            ("list_orders", {}),
+            ("list_orders", {"mission_id": "M-1"}),
+        ]
 
     asyncio.run(run())

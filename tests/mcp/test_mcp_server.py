@@ -309,6 +309,29 @@ def test_cumulative_spend_is_enforced(setup):
 
 
 
+@pytest.mark.parametrize("items, reason, hint", [
+    ([{"sku": "BOOK-002", "qty": 4}], "BOOK-002 (asked 4, 3 left)", "smaller quantity"),
+    ([{"sku": "BOOK-007", "qty": 1}], "BOOK-007 (asked 1, 0 left)", "another product"),
+    ([{"sku": "BOOK-002", "qty": 4}, {"sku": "BOOK-007", "qty": 1}],
+     "BOOK-002 (asked 4, 3 left), BOOK-007 (asked 1, 0 left)", "another product"),
+])
+def test_stock_refusal_lists_shortages_without_approval(setup, items, reason, hint):
+    c, mid, home = setup
+    sold = [{"sku": sku, "qty": c.tool("get_product", sku=sku)["stock_left"] - left}
+            for sku, left in (("BOOK-002", 3), ("BOOK-007", 0))]
+    orders = {"previous": {"mission_id": "other", "items": sold}}
+    (home / "orders.json").write_text(json.dumps(orders), encoding="utf-8")
+
+    result = c.tool("propose_purchase", mission_id=mid, items=items)
+    assert result["decision"] == "REJECT"
+    assert result["rule_id"] == "STOCK"
+    assert result["reason"] == f"not enough stock: {reason}"
+    assert hint in result["hint"]
+    assert "approval_id" not in result
+    approvals = home / "approvals.json"
+    assert not approvals.exists() or json.loads(approvals.read_text(encoding="utf-8")) == {}
+
+
 def test_two_approvals_cannot_sell_more_than_the_stock(tmp_path):
     # Approvals do not reserve stock, so place_order checks it again (issue #39).
     r = cli(tmp_path, "mission", "new", "--budget", "20000", "--category", "books", "--hours", "1")
@@ -943,6 +966,26 @@ def test_cli_config_client(tmp_path):
     assert cli(tmp_path, "config", "--client", "emacs").returncode == 2
 
 
+@pytest.mark.parametrize("client", ["claude", "cursor", "vscode", "windsurf", "gemini", "codex", "goose", "zed", "cline"])
+@pytest.mark.parametrize("spelling", [str.lower, str.upper, str.title])
+def test_cli_config_client_accepts_any_letter_case(tmp_path, client, spelling):
+    want = cli(tmp_path, "config", "--client", client)
+    assert want.returncode == 0, want.stderr
+    for given in (spelling(client), f"  {spelling(client)}  "):
+        got = cli(tmp_path, "config", "--client", given)
+        assert got.returncode == 0, got.stderr
+        assert got.stdout == want.stdout
+        assert got.stderr == want.stderr
+
+
+def test_cli_config_client_still_refuses_an_unknown_name(tmp_path):
+    result = cli(tmp_path, "config", "--client", "Emacs")
+    assert result.returncode == 2
+    assert result.stdout == ""
+    assert "invalid choice" in result.stderr
+    assert "cursor" in result.stderr
+
+
 @pytest.mark.parametrize(("client", "key"), [("zed", "context_servers"), ("cline", "mcpServers")])
 def test_cli_config_zed_and_cline(tmp_path, client, key):
     server = json.loads(cli(tmp_path, "config").stdout)["mcpServers"]["sellable"]
@@ -1035,12 +1078,12 @@ def test_cli_mission_new_refuses_unusable_missions(tmp_path, args, message):
 
 
 def test_cli_mission_new_accepts_subhour_lifetime_of_at_least_one_second(tmp_path):
+    before = time.time()
     r = cli(tmp_path, "mission", "new", "--budget", "100", "--category", "books", "--hours", "0.001")
+    after = time.time()
     assert r.returncode == 0, r.stderr
-    mission_id = json.loads(r.stdout)["mission_id"]
-    inspected = cli(tmp_path, "mission", "inspect", mission_id)
-    assert inspected.returncode == 0, inspected.stderr
-    assert json.loads(inspected.stdout)["status"] == "ACTIVE"
+    expires_at = json.loads(r.stdout)["expires_at"]
+    assert int(before + 3.6) <= expires_at <= int(after + 3.6)
 
 
 @pytest.mark.parametrize("damage", [b'{"body":', b'\xff', b'null'])
@@ -1156,8 +1199,6 @@ def test_search_keeps_filler_only_queries(setup, query):
 
 
 def test_search_catalog_is_fast_and_ignores_attribute_keys():
-    import time
-
     from mcp_server.server import tool_search_catalog
 
     # Attribute key "battery_h" must not match "battery_h" or "bat".
@@ -1165,10 +1206,11 @@ def test_search_catalog_is_fast_and_ignores_attribute_keys():
     assert "XEAR-006" not in bat_skus  # AirPods Pro
     assert "XHDPH-006" not in bat_skus  # Sony WH-1000XM5
 
-    t0 = time.perf_counter()
+    # Count CPU work, excluding time spent waiting for a busy machine.
+    t0 = time.process_time()
     for q in ("bat", "cricket bat", "pen", "laptop", "true"):
         tool_search_catalog(query=q, max_results=8)
-    elapsed_ms = (time.perf_counter() - t0) * 1000 / 5
+    elapsed_ms = (time.process_time() - t0) * 1000 / 5
     assert elapsed_ms < 50.0
 
 
@@ -1581,3 +1623,54 @@ def test_doctor_multiple_simultaneous_failures_reported(tmp_path):
     assert "[FAIL] Active missions: store damaged or unreadable" in r.stdout
     assert "[FAIL] Audit verification failed" in r.stdout
     assert "Overall status: UNHEALTHY" in r.stdout
+
+
+@pytest.mark.parametrize("pad", [" {} ", "\t{}\t", "\n{}\n"])
+def test_orders_get_ignores_spaces_around_the_id(setup, pad):
+    c, mid, home = setup
+    proposal = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
+    order = c.tool("place_order", approval_id=proposal["approval_id"])
+    oid = order["order_id"]
+
+    exact = cli(home, "orders", "get", oid)
+    assert exact.returncode == 0, exact.stderr
+    padded = cli(home, "orders", "get", pad.format(oid))
+    assert padded.returncode == 0, padded.stderr
+    assert padded.stdout == exact.stdout
+
+    missing = cli(home, "orders", "get", pad.format("missing"))
+    assert missing.returncode == 1
+    assert json.loads(missing.stdout) == {"error": "unknown order missing"}
+
+
+def test_the_mission_filters_ignore_spaces_around_the_id(setup):
+    c, mid, home = setup
+    proposal = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
+    order = c.tool("place_order", approval_id=proposal["approval_id"])
+
+    exact = cli(home, "orders", "--mission", mid)
+    assert exact.returncode == 0, exact.stderr
+    assert json.loads(exact.stdout)
+    for padded in (f" {mid} ", f"\t{mid}\n"):
+        got = cli(home, "orders", "--mission", padded)
+        assert got.returncode == 0, got.stderr
+        assert got.stdout == exact.stdout
+
+    exact_log = cli(home, "audit", "log", "--mission", mid)
+    assert exact_log.returncode == 0, exact_log.stderr
+    for padded in (f" {mid} ", f"\t{mid}\n"):
+        got = cli(home, "audit", "log", "--mission", padded)
+        assert got.returncode == 0, got.stderr
+        assert got.stdout == exact_log.stdout
+
+    unknown = cli(home, "audit", "log", "--mission", " m_missing ")
+    assert unknown.returncode == 1
+    assert unknown.stderr.strip() == "unknown mission m_missing"
+    assert order["order_id"] in exact_log.stdout
+
+
+@pytest.mark.parametrize("blank", ["", "   ", "\t\n"])
+def test_a_blank_id_is_still_refused(tmp_path, blank):
+    assert json.loads(cli(tmp_path, "orders", "get", blank).stdout) == {"error": "order id is required"}
+    assert cli(tmp_path, "orders", "--mission", blank).returncode == 2
+    assert cli(tmp_path, "audit", "log", "--mission", blank).returncode == 2

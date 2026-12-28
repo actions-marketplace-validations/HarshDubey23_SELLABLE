@@ -7,10 +7,12 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -278,6 +280,126 @@ def test_store_check_route_refuses_bad_input_and_rations_each_client(sandbox):
     assert sandbox.post({}, path="/proof")[0] == 200   # the other tools keep their own allowance
 
 
+@pytest.fixture
+def mocked_origin_server(tmp_path, monkeypatch):
+    """Real loopback HTTP, but none of the four routes call a store or create a purchase."""
+    from mcp_server import check, proof, storefront
+    from mcp_server import http_server as hs
+
+    monkeypatch.setattr(hs, "_hits", {})
+    monkeypatch.setattr(hs, "_sessions", {"fixture": {"home": str(tmp_path), "seen": time.time()}})
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
+    monkeypatch.setenv("SELLABLE_MCP_QUIET", "1")
+    monkeypatch.setenv("SELLABLE_TRUSTED_PROXY_HOPS", "0")
+    callbacks = {
+        "/check": Mock(return_value={"mock": "/check"}),
+        "/storefront": Mock(return_value={"mock": "/storefront"}),
+        "/proof": Mock(return_value={"mock": "/proof"}),
+        "/mcp": Mock(return_value=json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"mock": "/mcp"}})),
+    }
+    monkeypatch.setattr(check, "check_public", callbacks["/check"])
+    monkeypatch.setattr(storefront, "lookup", callbacks["/storefront"])
+    monkeypatch.setattr(proof, "check", callbacks["/proof"])
+    monkeypatch.setattr(hs.core, "handle_message", callbacks["/mcp"])
+
+    class OriginHandler(hs.Handler):
+        sandbox = True
+        origins = ("https://allowed.example",)
+
+    with hs.ThreadingHTTPServer(("127.0.0.1", 0), OriginHandler) as server:
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def post(path, origin="https://allowed.example", refused=False):
+            # A refusal is sent before the body is read, and /proof never reads one. Closing with
+            # an unread body can reset the connection on Windows, so send none in those cases.
+            headers = {"Content-Type": "application/json", "Mcp-Session-Id": "fixture"}
+            if origin is not None:
+                headers["Origin"] = origin
+            conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+            try:
+                body = {"jsonrpc": "2.0", "id": 1, "method": "ping"} if path == "/mcp" else {}
+                conn.request("POST", path, None if refused or path == "/proof" else json.dumps(body), headers)
+                response = conn.getresponse()
+                return response.status, response.headers, json.loads(response.read())
+            finally:
+                conn.close()
+
+        try:
+            yield post, callbacks, hs
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+@pytest.mark.parametrize("path", ["/check", "/storefront", "/proof", "/mcp"])
+def test_blocked_origin_is_forbidden_without_consuming_rate_limit(mocked_origin_server, path):
+    post, callbacks, hs = mocked_origin_server
+    for origin in ("https://blocked.example", "null", "https://allowed.example.evil.example"):
+        status, headers, body = post(path, origin, refused=True)
+        assert status == 403 and body == {"error": "origin not allowed"}
+        assert "Retry-After" not in headers
+        assert headers["Access-Control-Allow-Origin"] == "null"
+        assert not hs._hits
+        callbacks[path].assert_not_called()
+
+    # An allowed origin and a client with no Origin still reach the mock.
+    for origin in ("https://allowed.example", None):
+        status, headers, body = post(path, origin)
+        assert status == 200
+        assert headers["Access-Control-Allow-Origin"] == (origin or "*")
+        assert (body["result"] if path == "/mcp" else body) == {"mock": path}
+    assert callbacks[path].call_count == 2
+    assert len(hs._hits["127.0.0.1"]) == 2
+    if path == "/check":
+        assert len(hs._hits["check 127.0.0.1"]) == 2
+    else:
+        assert "check 127.0.0.1" not in hs._hits
+
+
+@pytest.mark.parametrize("path", ["/check", "/storefront", "/proof", "/mcp"])
+def test_general_rate_limit_retry_after_and_blocked_origin_precedence(mocked_origin_server, path):
+    post, callbacks, hs = mocked_origin_server
+    key = "127.0.0.1"
+    hs._hits[key] = [time.time()] * (hs.RATE_PER_MIN - 1)
+    assert post(path)[0] == 200
+    assert len(hs._hits[key]) == hs.RATE_PER_MIN
+
+    status, headers, body = post(path, refused=True)
+    assert status == 429 and "error" in body
+    assert headers["Retry-After"] == ("30" if path == "/mcp" else "60")
+    assert callbacks[path].call_count == 1
+    assert len(hs._hits[key]) == hs.RATE_PER_MIN + 1
+    if path == "/check":
+        assert len(hs._hits["check " + key]) == 1  # the shared limit short-circuits the check limit
+
+    counts = {bucket: list(hits) for bucket, hits in hs._hits.items()}
+    status, headers, body = post(path, "https://blocked.example", refused=True)
+    assert status == 403 and body == {"error": "origin not allowed"}
+    assert "Retry-After" not in headers
+    assert hs._hits == counts
+    assert callbacks[path].call_count == 1
+
+
+def test_check_specific_rate_limit_retry_after(mocked_origin_server):
+    post, callbacks, hs = mocked_origin_server
+    key = "check 127.0.0.1"
+    hs._hits[key] = [time.time()] * (hs.CHECKS_PER_MIN - 1)
+    assert post("/check")[0] == 200
+    status, headers, body = post("/check", refused=True)
+    assert status == 429 and "error" in body
+    assert headers["Retry-After"] == "60"
+    assert callbacks["/check"].call_count == 1
+    assert len(hs._hits[key]) == hs.CHECKS_PER_MIN + 1
+    assert len(hs._hits["127.0.0.1"]) == 2
+
+    counts = {bucket: list(hits) for bucket, hits in hs._hits.items()}
+    assert post("/check", "https://blocked.example", refused=True)[0] == 403
+    assert hs._hits == counts
+    assert post("/storefront")[0] == 200  # only /check has exhausted its separate allowance
+    assert callbacks["/storefront"].call_count == 1
+
+
 def test_spoofed_forwarded_for_does_not_escape_the_rate_limit(sandbox):
     """#52: a fresh X-Forwarded-For per request used to be a fresh rate-limit key."""
     codes = [sandbox.post({"jsonrpc": "2.0", "id": 1, "method": "ping"}, "nope",
@@ -441,3 +563,130 @@ def test_public_sandbox_does_not_require_token(tmp_path):
         _init(s)
     finally:
         s.close()
+
+
+@pytest.mark.parametrize("value", ["one", "1.5", "-1", "two hops"])
+def test_a_bad_proxy_hop_count_stops_the_server_before_it_listens(tmp_path, value):
+    r = _serve(tmp_path, "--sandbox", env={"SELLABLE_TRUSTED_PROXY_HOPS": value})
+    assert r.returncode == 1
+    assert "SELLABLE_TRUSTED_PROXY_HOPS" in r.stderr and repr(value) in r.stderr
+    assert "Traceback" not in r.stderr
+    assert "Streamable HTTP on" not in r.stdout
+
+
+@pytest.mark.parametrize("value, hops", [("", 0), ("0", 0), ("1", 1), ("2", 2), (" 1 ", 1)])
+def test_a_valid_proxy_hop_count_is_read_as_written(monkeypatch, value, hops):
+    from mcp_server import http_server
+
+    monkeypatch.setenv("SELLABLE_TRUSTED_PROXY_HOPS", value)
+    assert http_server._trusted_proxy_hops() == hops
+
+
+def test_an_unset_proxy_hop_count_means_none(monkeypatch):
+    from mcp_server import http_server
+
+    monkeypatch.delenv("SELLABLE_TRUSTED_PROXY_HOPS", raising=False)
+    assert http_server._trusted_proxy_hops() == 0
+
+
+@pytest.mark.parametrize(("host", "expected"), [
+    ("127.0.0.1", True),
+    ("127.0.0.2", True),
+    ("127.255.255.254", True),
+    ("::1", True),
+    ("0:0:0:0:0:0:0:1", True),
+    ("localhost", True),
+    ("LOCALHOST", True),
+    ("0.0.0.0", False),
+    ("::", False),
+    ("192.168.1.5", False),
+    ("10.0.0.1", False),
+    ("example.com", False),
+    ("localhost.example.com", False),
+    ("", False),
+])
+def test_is_loopback_host_fails_closed(host, expected):
+    from mcp_server.http_server import _is_loopback_host
+
+    assert _is_loopback_host(host) is expected
+
+
+@pytest.mark.parametrize(("host", "expected"), [
+    ("::1", "[::1]"),
+    ("::", "[::]"),
+    ("127.0.0.1", "127.0.0.1"),
+    ("127.0.0.2", "127.0.0.2"),
+    ("localhost", "localhost"),
+])
+def test_format_host_brackets_ipv6_literals(host, expected):
+    from mcp_server.http_server import _format_host
+
+    assert _format_host(host) == expected
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "192.168.1.5", "example.com"])
+def test_non_loopback_hosts_still_require_token(tmp_path, host):
+    result = _serve(tmp_path, "--host", host, env={"SELLABLE_MCP_TOKEN": ""})
+    assert result.returncode == 1
+    assert "32+ ASCII characters" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def _free_port_for(host: str, family: socket.AddressFamily) -> int:
+    try:
+        with socket.socket(family, socket.SOCK_STREAM) as s:
+            s.bind((host, 0))
+            return s.getsockname()[1]
+    except OSError as exc:
+        pytest.skip(f"cannot bind {host} on this machine: {exc}")
+
+
+def _start_and_check_loopback(tmp_path: Path, host: str, family: socket.AddressFamily) -> None:
+    port = _free_port_for(host, family)
+    display_host = f"[{host}]" if family == socket.AF_INET6 else host
+    base = f"http://{display_host}:{port}"
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT),
+        "SELLABLE_MCP_QUIET": "1",
+        "SELLABLE_HOME": str(tmp_path / "private"),
+        "SELLABLE_MCP_TOKEN": "",
+    }
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "mcp_server.server", "serve", "--http",
+         "--host", host, "--port", str(port)],
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+    )
+    try:
+        for _ in range(100):
+            if proc.poll() is not None:
+                raise AssertionError(f"server exited early: {proc.stderr.read()}")
+            try:
+                with urllib.request.urlopen(base + "/health", timeout=1) as resp:
+                    assert resp.status == 200
+                    assert json.loads(resp.read())["ok"] is True
+                break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise AssertionError(f"server on {base} did not start")
+        banner = proc.stdout.readline()
+        assert f"http://{display_host}:{port}/mcp" in banner
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+def test_loopback_ipv4_127_0_0_2_starts_without_token(tmp_path):
+    _start_and_check_loopback(tmp_path, "127.0.0.2", socket.AF_INET)
+
+
+def test_loopback_ipv6_starts_without_token_and_prints_bracketed_url(tmp_path):
+    if not socket.has_ipv6:
+        pytest.skip("IPv6 not supported by Python build")
+    _start_and_check_loopback(tmp_path, "::1", socket.AF_INET6)

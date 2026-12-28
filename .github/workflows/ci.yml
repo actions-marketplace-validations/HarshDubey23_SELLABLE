@@ -1,9 +1,23 @@
 name: CI & Zero-Excuse Reliability Gate
-on: [push, pull_request, workflow_dispatch]
+on:
+  # A branch in this repository fires `push` and `pull_request` both, so a push
+  # to a branch that has a pull request would run every job twice. Only `main`
+  # runs on push; every other branch runs once, as a pull request.
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 # Read-only token: this workflow only checks out code and uploads artifacts.
 permissions:
   contents: read
+
+# A pull request is grouped by its number, so a new commit replaces the older
+# run of that pull request. Every other run gets a group of its own, so a commit
+# on `main` is never cancelled by a run that is waiting behind it.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 # A failing job that only says "exit code 1" costs an hour of guessing.
 # Every gate below surfaces its own summary as a GitHub annotation, which

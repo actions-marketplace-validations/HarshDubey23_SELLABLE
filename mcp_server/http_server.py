@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import tempfile
 import threading
 import time
@@ -100,10 +101,21 @@ def _client_ip(peer: str, forwarded: str, hops: int) -> str:
 
 
 def _trusted_proxy_hops() -> int:
-    try:
-        return max(0, int(os.environ.get("SELLABLE_TRUSTED_PROXY_HOPS", "0") or 0))
-    except ValueError:
+    """How many proxies sit in front of the server. Unset or empty means none."""
+    raw = (os.environ.get("SELLABLE_TRUSTED_PROXY_HOPS") or "").strip()
+    if not raw:
         return 0
+    try:
+        hops = int(raw)
+    except ValueError:
+        hops = -1
+    if hops < 0:
+        # Silently reading "one" as 0 puts every visitor in one rate limit, so refuse it instead.
+        raise SystemExit(
+            f"SELLABLE_TRUSTED_PROXY_HOPS must be a whole number of proxies, not {raw!r}. "
+            "Leave it unset, or set 0, 1, 2 and so on."
+        )
+    return hops
 
 
 def _count(msg: dict[str, Any], resp: str | None) -> None:
@@ -222,12 +234,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         url = urlparse(self.path)
         if url.path in ("/storefront", "/check") and self.sandbox:
+            if self._allowed_origin() is None:
+                return self._send(403, json.dumps({"error": "origin not allowed"}))
+            if _limited(self._ip()) or url.path == "/check" and _limited("check " + self._ip(), CHECKS_PER_MIN):
+                return self._send(429, json.dumps({"error": "Wait a minute before trying again."}),
+                                  headers={"Retry-After": "60"})
             from mcp_server.check import CannotCheck, check_public
             from mcp_server.storefront import StoreUnavailable, lookup
 
-            if (self._allowed_origin() is None or _limited(self._ip())
-                    or url.path == "/check" and _limited("check " + self._ip(), CHECKS_PER_MIN)):
-                return self._send(429, json.dumps({"error": "Wait a minute before trying again."}))
             length = self.headers.get("Content-Length", "")
             if (not length.isascii() or not length.isdigit() or len(length) > 4
                     or not 1 <= int(length) <= 2048 or self.headers.get_content_type() != "application/json"):
@@ -245,8 +259,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(502, json.dumps({"error": "Store unavailable. Try again shortly."}))
             return self._send(200, json.dumps(result), headers={"Cache-Control": "no-store"})
         if url.path == "/proof" and self.sandbox:
-            if self._allowed_origin() is None or _limited(self._ip()):
-                return self._send(429, json.dumps({"error": "try again later"}))
+            if self._allowed_origin() is None:
+                return self._send(403, json.dumps({"error": "origin not allowed"}))
+            if _limited(self._ip()):
+                return self._send(429, json.dumps({"error": "try again later"}),
+                                  headers={"Retry-After": "60"})
             from mcp_server.proof import check
             qty = self.headers.get("X-Book-Count", "6")
             if qty not in {"1", "2", "3", "4", "5", "6"}:
@@ -376,29 +393,58 @@ def landing(host: str, sandbox: bool) -> str:
                 .replace("{{MODE}}", mode).replace("{{SANDBOX}}", "true" if sandbox else "false"))
 
 
+class _IPv6ThreadingHTTPServer(ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _is_loopback_host(host: str) -> bool:
+    """True only for localhost and IPv4/IPv6 loopback literals; fail closed otherwise."""
+    if host.lower() == "localhost":
+        return True
+    try:
+        addr = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return addr.is_loopback
+
+
+def _is_ipv6_host(host: str) -> bool:
+    try:
+        return isinstance(ipaddress.ip_address(host), ipaddress.IPv6Address)
+    except ValueError:
+        return False
+
+
+def _format_host(host: str) -> str:
+    return f"[{host}]" if _is_ipv6_host(host) else host
+
+
 def run(host: str = "127.0.0.1", port: int = 8765, sandbox: bool = False) -> None:
+    _trusted_proxy_hops()  # refuse a bad value before the port is bound
     Handler.sandbox = sandbox
     Handler.token = os.environ.get("SELLABLE_MCP_TOKEN", "")
     # Without a token, the Origin header is all that separates the user from any website they visit.
     default = "*" if sandbox or Handler.token else ""
     Handler.origins = tuple(o.strip() for o in os.environ.get("SELLABLE_ALLOWED_ORIGINS", default).split(",") if o.strip())
-    if not sandbox and host not in ("127.0.0.1", "localhost"):
+    if not sandbox and not _is_loopback_host(host):
         if len(Handler.token) < 32 or not Handler.token.isascii():
             raise SystemExit(
                 "Refusing to expose your private missions without a valid token. "
-                 "Set SELLABLE_MCP_TOKEN (32+ ASCII characters; "
-                 "generate one with openssl rand -hex 24), "
-                 "bind to 127.0.0.1, or use --sandbox."
-        )
+                "Set SELLABLE_MCP_TOKEN (32+ ASCII characters; "
+                "generate one with openssl rand -hex 24), "
+                "bind to 127.0.0.1, or use --sandbox."
+            )
     if sandbox:
         core.INSTRUCTIONS = (core.INSTRUCTIONS + " This is a public sandbox: the mission was signed "
                              "for this session by the person who configured the server URL, and "
                              "payments are simulated.")
+    server_cls = _IPv6ThreadingHTTPServer if _is_ipv6_host(host) else ThreadingHTTPServer
+    display_host = _format_host(host)
     try:
-        httpd = ThreadingHTTPServer((host, port), Handler)
+        httpd = server_cls((host, port), Handler)
     except (OSError, OverflowError) as error:
-        raise SystemExit(f"cannot listen on {host}:{port}: {getattr(error, 'strerror', None) or error}")
-    print(f"sellable-mcp: Streamable HTTP on http://{host}:{port}/mcp "
+        raise SystemExit(f"cannot listen on {display_host}:{port}: {getattr(error, 'strerror', None) or error}")
+    print(f"sellable-mcp: Streamable HTTP on http://{display_host}:{port}/mcp "
           f"({'sandbox' if sandbox else 'private'})", flush=True)
     try:
         httpd.serve_forever()
