@@ -9,10 +9,11 @@ import os
 import sqlite3
 import time
 from contextlib import closing, contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 
 from mcp_server import server, sources, store
+from mcp_server._http import ThreadingHTTPServer
 
 
 @contextmanager
@@ -86,13 +87,24 @@ def reviews():
     return {"reviews": rows[::-1], "orders": list(store.orders().values()), "audit": store.verify_audit()}
 
 
+class DecisionRefused(ValueError):
+    """A refused decision. Its message is fixed text, written to be shown to the shop owner."""
+
+
 def decide(aid, decision):
+    if decision not in ("APPROVED", "DENIED"):
+        raise DecisionRefused("The decision must be APPROVED or DENIED")
     records = store.approvals()
     rec = records.get(aid)
-    if decision not in ("APPROVED", "DENIED") or not rec or rec.get("review") or rec["used"]:
-        raise ValueError("Invalid or already reviewed")
+    if not rec:
+        raise DecisionRefused("No purchase has this approval ID")
+    if rec["used"]:
+        raise DecisionRefused("This purchase was already ordered")
+    if rec.get("review"):
+        raise DecisionRefused("This purchase was already approved" if rec["review"] == "APPROVED"
+                              else "This purchase was already denied")
     if time.time() >= rec["expires_at"]:
-        raise ValueError("Expired")
+        raise DecisionRefused("This purchase expired before it was decided")
     rec["review"] = decision
     store.save_approvals(records)
     store.append_audit({"type": "HUMAN_REVIEW", "approval_id": aid,
@@ -101,6 +113,28 @@ def decide(aid, decision):
 
 
 class Handler(BaseHTTPRequestHandler):
+    def parse_request(self) -> bool:
+        if not super().parse_request():
+            return False
+        # Use the same paths as the existing GET and POST handlers.
+        allowed: tuple[str, ...]
+        if self.path == "/":
+            allowed = ("GET",)
+        elif self.path in ("/mcp", "/reviews", "/decide"):
+            allowed = ("POST",)
+        else:
+            allowed = ()
+        if self.command in allowed or (not allowed and self.command in ("GET", "POST")):
+            return True
+        if not self.allowed():
+            self.reply(403, {"error": "origin or host not allowed"})
+        elif allowed:
+            message = "Use POST for /mcp" if self.path == "/mcp" and self.command == "GET" else "Method not allowed"
+            self.reply(405, {"error": message}, headers={"Allow": ", ".join(allowed)})
+        else:
+            self.reply(404, {"error": "Not found"})
+        return False
+
     def log_message(self, *args):
         pass
 
@@ -115,7 +149,8 @@ class Handler(BaseHTTPRequestHandler):
         for name, header_value in (headers or {}).items():
             self.send_header(name, header_value)
         self.end_headers()
-        self.wfile.write(body)
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def allowed(self):
         address = f"127.0.0.1:{self.server.server_port}"
@@ -129,8 +164,6 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply(403)
         if self.path == "/":
             return self.reply(200, Path(__file__).with_name("review.html").read_bytes(), True)
-        if self.path == "/mcp":
-            return self.reply(405, {"error": "Use POST for /mcp"}, headers={"Allow": "POST"})
         self.reply(404)
 
     def do_POST(self):
@@ -175,6 +208,8 @@ class Handler(BaseHTTPRequestHandler):
                     result = json.loads(raw) if raw else None
                     if result and result.get("result", {}).get("isError"):
                         store.database.get().rollback()
+        except DecisionRefused as refusal:
+            return self.reply(400, {"error": str(refusal)})
         except (KeyError, TypeError, ValueError, AttributeError):
             return self.reply(400, {"error": "Invalid, expired or already decided request"})
         except (OSError, sqlite3.Error):
@@ -208,6 +243,8 @@ def main():
     parser.add_argument("--forbid", action="append", default=[], help="Forbidden catalog category (repeatable).")
     parser.add_argument("--hours", type=int, default=24, help="Initial mission lifetime in hours (default: %(default)s).")
     parser.add_argument("--port", type=int, default=8795, help="Local HTTP port (default: %(default)s).")
+    parser.add_argument("--version", action="version", help="print the installed version and exit",
+                        version=f"%(prog)s {server.SERVER_INFO['version']}")
     args = parser.parse_args()
     agent = os.environ.get("SELLABLE_AGENT_TOKEN", "")
     operator = os.environ.get("SELLABLE_REVIEW_TOKEN", "")

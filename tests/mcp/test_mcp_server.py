@@ -114,6 +114,18 @@ def test_cli_mission_intent_uses_default_for_blank_input(tmp_path, intent, expec
     assert json.loads(result.stdout)["intent"] == expected
 
 
+def test_cli_mission_intent_limit_accepts_500_and_refuses_501(tmp_path):
+    refused = cli(tmp_path, "mission", "new", "--budget", "500", "--category", "books", "--intent", "x" * 501)
+    assert refused.returncode == 2
+    assert "--intent" in refused.stderr and "500" in refused.stderr
+    assert not (tmp_path / "missions.json").exists()
+    assert not (tmp_path / "audit.jsonl").exists()
+
+    accepted = cli(tmp_path, "mission", "new", "--budget", "500", "--category", "books", "--intent", "x" * 500)
+    assert accepted.returncode == 0, accepted.stderr
+    assert json.loads(accepted.stdout)["intent"] == "x" * 500
+
+
 def test_cli_mission_new_deduplicates_categories_and_forbid_in_order(tmp_path):
     r = cli(
         tmp_path,
@@ -499,6 +511,74 @@ def test_editing_the_budget_on_disk_breaks_the_signature(setup):
     assert r["decision"] == "REJECT" and r["rule_id"] == "R9_SIGNATURE"
 
 
+def _capped_mission(home: Path, cap: int | None) -> str:
+    """Sign a mission with the real command; `cap` is in paise."""
+    option = [] if cap is None else ["--max-item-price", f"{cap // 100}.{cap % 100:02d}"]
+    r = cli(home, "mission", "new", "--budget", "100000", "--category", "books", *option)
+    assert r.returncode == 0, r.stderr
+    return json.loads(r.stdout)["mission_id"]
+
+
+def _edit_mission(home: Path, mid: str, **changes) -> None:
+    f = home / "missions.json"
+    ms = json.loads(f.read_text(encoding="utf-8"))
+    for name, value in changes.items():
+        if value == "REMOVE":
+            del ms[mid][name]
+        else:
+            ms[mid][name] = value
+    f.write_text(json.dumps(ms), encoding="utf-8")
+
+
+def test_item_price_cap_end_to_end(setup):
+    c, plain, home = setup
+    books = sorted(c.tool("search_catalog", category="books", max_results=25)["results"],
+                   key=lambda p: p["price_paise"])
+    at, over = books[0], books[-1]
+    assert at["price_paise"] < over["price_paise"]
+    mid = _capped_mission(home, at["price_paise"])
+
+    assert "R13" in [r["id"] for r in c.tool("get_policy")["rules"]]
+    listed = {m["mission_id"]: m for m in c.tool("list_missions")["missions"]}
+    assert listed[mid]["max_item_price"] == at["price"]
+    assert "max_item_price" not in listed[plain]
+
+    refused = c.tool("propose_purchase", mission_id=mid, items=[{"sku": over["sku"], "qty": 1}])
+    assert refused["decision"] == "REJECT" and refused["rule_id"] == "R13_ITEM_PRICE"
+    assert "per-item price cap" in refused["hint"]
+    assert "approval_id" not in refused
+
+    ok = c.tool("propose_purchase", mission_id=mid, items=[{"sku": at["sku"], "qty": 2}])
+    assert ok["decision"] == "APPROVE", ok
+    assert c.tool("place_order", approval_id=ok["approval_id"])["status"] == "PAID"
+
+    # The cap is checked again when the order is placed, not only when it is proposed.
+    held = c.tool("propose_purchase", mission_id=mid, items=[{"sku": at["sku"], "qty": 1}])
+    _edit_mission(home, mid, max_item_price_paise="REMOVE")
+    late = c.tool("place_order", approval_id=held["approval_id"])
+    assert late["status"] == "REFUSED" and "R9_SIGNATURE" in late["reason"]
+    assert len(c.tool("list_orders", mission_id=mid)["orders"]) == 1
+
+
+@pytest.mark.parametrize("cap", [10_000_000, "REMOVE", None, "abc"])
+def test_editing_or_removing_the_item_cap_breaks_the_signature(setup, cap):
+    c, _, home = setup
+    mid = _capped_mission(home, 100)
+    _edit_mission(home, mid, max_item_price_paise=cap)
+    r = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
+    assert r["decision"] == "REJECT" and r["rule_id"] == "R9_SIGNATURE"
+
+
+def test_item_cap_is_stored_and_audited_only_when_set(tmp_path):
+    capped, plain = (_capped_mission(tmp_path, cap) for cap in (80_000, None))
+    ms = json.loads((tmp_path / "missions.json").read_text(encoding="utf-8"))
+    log = (tmp_path / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+    signed = {b["mission_id"]: b for b in (json.loads(line)["body"] for line in log)}
+    for saved in (ms, signed):
+        assert saved[capped]["max_item_price_paise"] == 80_000
+        assert "max_item_price_paise" not in saved[plain]
+
+
 def test_revoked_mission_is_refused(setup):
     c, mid, home = setup
     ok = c.tool("propose_purchase", mission_id=mid, items=[{"sku": cheapest(c, "books"), "qty": 1}])
@@ -664,6 +744,27 @@ def test_non_object_params_and_non_string_tool_name_are_refused(setup):
     assert c.call("ping")["result"] == {}
 
 
+@pytest.mark.parametrize(("module", "program"), [
+    ("merchant", "sellable-merchant"),
+    ("replay", "sellable-replay"),
+])
+def test_other_cli_version_flags(tmp_path, module, program):
+    from mcp_server.server import SERVER_INFO
+
+    home = tmp_path / "unused"
+    env = {**os.environ, "SELLABLE_HOME": str(home), "PYTHONPATH": str(ROOT)}
+    env.pop("SELLABLE_AGENT_TOKEN", None)
+    env.pop("SELLABLE_REVIEW_TOKEN", None)
+    result = subprocess.run(
+        [sys.executable, "-m", f"mcp_server.{module}", "--version"],
+        cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"{program} {SERVER_INFO['version']}"]
+    assert result.stderr == ""
+    assert not home.exists()
+
+
 def test_version_flag_matches_server_info(tmp_path):
     r = cli(tmp_path, "--version")
     assert r.returncode == 0, r.stderr
@@ -704,7 +805,7 @@ def test_cli_help_describes_commands_and_arguments(tmp_path, monkeypatch):
     commands = {
         "": ["mission", "catalog", "orders", "audit", "config", "demo", "--version"],
         "mission": ["new", "list", "revoke", "inspect"],
-        "mission new": ["--budget", "--category", "--forbid", "--hours", "--intent"],
+        "mission new": ["--budget", "--max-item-price", "--category", "--forbid", "--hours", "--intent"],
         "mission list": [],
         "mission revoke": ["mission_id"],
         "mission inspect": ["mission_id"],
@@ -1075,6 +1176,10 @@ def test_cli_config_with_uv_uses_uvx(monkeypatch):
 
 
 @pytest.mark.parametrize("args, message", [
+    (["--budget", "500", "--category", ""], "--category cannot be empty"),
+    (["--budget", "500", "--category", "  "], "--category cannot be empty"),
+    (["--budget", "500", "--category", "books", "--forbid", ""], "--forbid cannot be empty"),
+    (["--budget", "500", "--category", "books", "--forbid", "  "], "--forbid cannot be empty"),
     (["--budget", "2000", "--category", "toyz"], "unknown category toyz"),
     (["--budget", "2000", "--category", "books", "--forbid", "electronic"],
      "unknown category electronic"),
@@ -1107,7 +1212,9 @@ def test_cli_mission_new_refuses_unusable_missions(tmp_path, args, message):
 
 
 @pytest.mark.parametrize("budget, paise", [
+    ("2000", 200_000), ("2000.5", 200_050), ("2000.55", 200_055),
     ("₹2,000", 200_000), ("2,000", 200_000), ("1,00,000", 10_000_000),
+    ("9" * 26 + ".99", int("9" * 28)),
 ])
 def test_cli_mission_new_accepts_rupee_formatted_budget(tmp_path, budget, paise):
     r = cli(tmp_path, "mission", "new", "--budget", budget, "--category", "books")
@@ -1115,13 +1222,54 @@ def test_cli_mission_new_accepts_rupee_formatted_budget(tmp_path, budget, paise)
     assert json.loads(r.stdout)["budget_paise"] == paise
 
 
-@pytest.mark.parametrize("budget", ["2,00", "0,500", "1,2", "₹-500", "abc"])
+@pytest.mark.parametrize("budget", [
+    "2,00", "0,500", "1,2", "₹-500", "abc",
+    "2000.555", "2000.554", "1e3", "1E2", "0.001", "10_000", "9" * 27,
+])
 def test_cli_mission_new_refuses_malformed_budget(tmp_path, budget):
     r = cli(tmp_path, "mission", "new", "--budget", budget, "--category", "books")
     assert r.returncode == 2 and "Traceback" not in r.stderr
     assert "--budget must be an amount in rupees such as 2000 or" in r.stderr
     assert not (tmp_path / "missions.json").exists()
     assert not (tmp_path / "audit.jsonl").exists()
+
+
+@pytest.mark.parametrize("cap, paise", [
+    ("800", 80_000), ("₹800", 80_000), ("1,000", 100_000), ("800.55", 80_055),
+])
+def test_cli_mission_new_accepts_item_price_cap(tmp_path, cap, paise):
+    r = cli(tmp_path, "mission", "new", "--budget", "2000", "--category", "books",
+            "--max-item-price", cap)
+    assert r.returncode == 0, r.stderr
+    mission = json.loads(r.stdout)
+    assert mission["max_item_price_paise"] == paise
+    assert mission["budget_paise"] == 200_000
+
+
+@pytest.mark.parametrize("cap, message", [
+    ("0", "--max-item-price must be a positive number of rupees"),
+    ("-5", "--max-item-price must be an amount in rupees"),
+    ("800.555", "--max-item-price must be an amount in rupees"),
+    ("1e3", "--max-item-price must be an amount in rupees"),
+    ("abc", "--max-item-price must be an amount in rupees"),
+])
+def test_cli_mission_new_refuses_bad_item_price_cap(tmp_path, cap, message):
+    r = cli(tmp_path, "mission", "new", "--budget", "2000", "--category", "books",
+            "--max-item-price", cap)
+    assert r.returncode == 2 and "Traceback" not in r.stderr
+    assert message in r.stderr and "--budget must" not in r.stderr
+    assert not any((tmp_path / name).exists() for name in ("key", "missions.json", "audit.jsonl"))
+
+
+def test_cli_mission_new_without_item_price_cap_is_unchanged(tmp_path):
+    r = cli(tmp_path, "mission", "new", "--budget", "2000", "--category", "books")
+    assert r.returncode == 0, r.stderr
+    mission = json.loads(r.stdout)
+    assert list(mission) == ["mission_id", "intent", "budget_paise", "allowed_categories",
+                             "forbidden_categories", "expires_at"]
+    saved = json.loads((tmp_path / "missions.json").read_text(encoding="utf-8"))
+    assert set(saved[mission["mission_id"]]) == {*mission, "upsell_cap", "signature", "revoked",
+                                                 "created_at"}
 
 
 def test_cli_mission_new_accepts_subhour_lifetime_of_at_least_one_second(tmp_path):
@@ -1323,21 +1471,27 @@ def test_cli_catalog_categories_matches_tool(tmp_path):
     assert "list categories and product counts" in help_result.stdout
 
 
-@pytest.mark.parametrize("price", ["0", "500", "499.50"])
-def test_cli_catalog_price_matches_tool(tmp_path, price):
+@pytest.mark.parametrize("price, expected", [
+    ("0", 0), ("500", 500), ("499.50", 499.50),
+    ("1,299", 1299), ("\u20b91,299", 1299),
+    ("\u20b91299", 1299), ("1,29,999", 129999),
+])
+def test_cli_catalog_price_matches_tool(tmp_path, price, expected):
     result = cli(tmp_path, "catalog", "search", "--max-price", price, "--limit", "3")
     assert result.returncode == 0, result.stderr
     client = Client(tmp_path)
     try:
-        assert json.loads(result.stdout) == client.tool("search_catalog", max_price_inr=float(price), max_results=3)
+        assert json.loads(result.stdout) == client.tool("search_catalog", max_price_inr=expected, max_results=3)
     finally:
         client.close()
 
 
-@pytest.mark.parametrize("price", ["-1", "nan", "inf", "abc"])
+@pytest.mark.parametrize("price", ["-1", "nan", "inf", "abc", "1,2", "0,500", "\u20b9-1"])
 def test_cli_invalid_max_price(tmp_path, price):
     result = cli(tmp_path, "catalog", "search", "--max-price", price)
     assert result.returncode == 2 and "--max-price" in result.stderr
+    assert "non-negative number of rupees" in result.stderr
+    assert "invalid float value" not in result.stderr
     assert result.stdout == ""
 
 

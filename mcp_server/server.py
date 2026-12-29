@@ -3,7 +3,7 @@
 
 The agent gets catalog tools plus two money tools, and neither one takes a price or a payee:
 
-    propose_purchase(mission_id, items=[{sku, qty}])  ->  the deterministic gateway (R1-R12)
+    propose_purchase(mission_id, items=[{sku, qty}])  ->  the deterministic gateway (R1-R13)
                                                          decides; APPROVE mints a single-use
                                                          approval bound to the proposal hash
     place_order(approval_id)                          ->  executes only that approved basket,
@@ -35,6 +35,7 @@ from apps.api.gateway import engine  # noqa: E402
 from apps.api.gateway.types import Decision, Proposal, ProposalItem  # noqa: E402
 from apps.api.products import CATALOG  # noqa: E402
 from mcp_server import store  # noqa: E402
+from mcp_server.observability import observe_tool_call  # noqa: E402
 
 
 def _package_version() -> str:
@@ -164,6 +165,7 @@ POLICY: dict[str, Any] = {
         {"id": "R1", "summary": "catalog-priced total within the mission budget"},
         {"id": "R2", "summary": "no item from a forbidden category"},
         {"id": "R5", "summary": "every item inside the mission's allowed categories"},
+        {"id": "R13", "summary": "each unit's catalog price within the mission's per-item cap, if it has one"},
         {"id": "R4", "summary": "upsell cap"},
         {"id": "R3", "summary": "price equals catalog price (prices never come from the agent)"},
         {"id": "R11/R12", "summary": "negotiation and protocol bounds"},
@@ -237,12 +239,14 @@ def _mission_view(rec: dict[str, Any]) -> dict[str, Any]:
     remaining = max(0, rec["budget_paise"] - spent - pending)
     status = ("revoked" if rec.get("revoked") else "expired" if now >= rec["expires_at"]
               else "active")
+    cap = rec.get("max_item_price_paise")
     return {"mission_id": rec["mission_id"], "intent": rec["intent"], "status": status,
             "budget": _inr(rec["budget_paise"]), "spent": _inr(spent),
             "pending": _inr(pending), "remaining": _inr(remaining),
             "remaining_paise": remaining,
             "allowed_categories": rec["allowed_categories"],
             "forbidden_categories": rec["forbidden_categories"],
+            **({} if cap is None else {"max_item_price": _inr(cap)}),
             "expires_in_minutes": max(0, (rec["expires_at"] - now) // 60)}
 
 
@@ -505,6 +509,7 @@ def tool_propose_purchase(mission_id: str, items: list[dict[str, Any]],
         out["hint"] = {"R1_BUDGET": "choose cheaper items or fewer units",
                        "R2_FORBIDDEN": "that category is forbidden by the mission",
                        "R5_SCOPE": "only the mission's allowed categories can be bought",
+                       "R13_ITEM_PRICE": "choose an item at or below the mission's per-item price cap",
                        "R6_RATE_LIMIT": "wait a minute before proposing again",
                        "R9_SIGNATURE": "the mission signature does not verify",
                        "R10_EXPIRY": "the mission expired; ask the user for a new one",
@@ -641,25 +646,33 @@ def handle_message(msg: dict[str, Any]) -> str | None:
     if method == "tools/call":
         params = params or {}
         name = params.get("name", "")
-        if not isinstance(name, str):
-            return _error(req_id, -32602, "invalid params: tool name must be a string")
-        fn = TOOL_FUNCS.get(name)
-        if fn is None:
-            return _error(req_id, -32602, f"unknown tool: {name}")
-        try:
-            with store.locked():
-                out = fn(**(params.get("arguments") or {}))
-            refused = isinstance(out, dict) and (out.get("decision") == "REJECT"
-                                                 or out.get("status") == "REFUSED"
-                                                 or "error" in out)
-            return _result(req_id, {"content": [{"type": "text", "text": json.dumps(
-                out, indent=2, ensure_ascii=False, default=str)}],
-                "structuredContent": out, "isError": bool(refused and "error" in out)})
-        except TypeError as exc:
-            return _error(req_id, -32602, f"invalid arguments: {exc}")
-        except Exception as exc:  # report tool failures to the model instead of crashing
-            return _result(req_id, {"content": [{"type": "text", "text": f"tool error: {exc}"}],
-                                    "isError": True})
+        tool = name if isinstance(name, str) and name in TOOL_FUNCS else "<unknown>"
+        with observe_tool_call(tool) as obs:
+            if not isinstance(name, str):
+                return _error(req_id, -32602, "invalid params: tool name must be a string")
+            fn = TOOL_FUNCS.get(name)
+            if fn is None:
+                return _error(req_id, -32602, f"unknown tool: {name}")
+            try:
+                with store.locked():
+                    out = fn(**(params.get("arguments") or {}))
+                if isinstance(out, dict):
+                    obs["decision"] = (out.get("decision") or out.get("status")
+                                       or ("ERROR" if "error" in out else "OK"))
+                    obs["rule_id"] = out.get("rule_id")
+                else:
+                    obs["decision"] = "OK"
+                refused = isinstance(out, dict) and (out.get("decision") == "REJECT"
+                                                     or out.get("status") == "REFUSED"
+                                                     or "error" in out)
+                return _result(req_id, {"content": [{"type": "text", "text": json.dumps(
+                    out, indent=2, ensure_ascii=False, default=str)}],
+                    "structuredContent": out, "isError": bool(refused and "error" in out)})
+            except TypeError as exc:
+                return _error(req_id, -32602, f"invalid arguments: {exc}")
+            except Exception as exc:  # report tool failures to the model instead of crashing
+                return _result(req_id, {"content": [{"type": "text", "text": f"tool error: {exc}"}],
+                                        "isError": True})
     return _error(req_id, -32601, f"method not found: {method}")
 
 
