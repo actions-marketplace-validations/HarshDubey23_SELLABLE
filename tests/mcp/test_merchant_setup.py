@@ -339,12 +339,27 @@ def test_merchant_invalid_request(merchant_http, length, content_type, status, r
     merchant_http.putheader("Content-Type", content_type)
     if length is not None:
         merchant_http.putheader("Content-Length", length)
-    # The handler should reject before attempting to read an invalid body.
+    # A refusal must still arrive when the announced body is never sent.
     merchant_http.endheaders()
     response = merchant_http.getresponse()
     assert response.status == status
     assert response.getheader("Content-Type") == "application/json"
     assert reason.lower() in json.loads(response.read())["error"].lower()
+
+
+def test_repeated_merchant_refusals_with_unread_bodies(merchant_http):
+    auth = {"Authorization": "Bearer " + "a" * 32}
+    for _ in range(20):
+        for headers, body, expected in [
+            ({"Authorization": "Bearer wrong"}, b"discard-me", 401),
+            ({"Origin": "https://blocked.example"}, b"discard-me", 403),
+            ({**auth, "Content-Type": "text/plain"}, b"discard-me", 400),
+            ({**auth, "Content-Type": "application/json"}, b"x" * 70000, 413),
+        ]:
+            merchant_http.request("POST", "/mcp", body, headers)
+            response = merchant_http.getresponse()
+            assert response.status == expected
+            assert b"discard-me" not in response.read()
 
 
 def test_merchant_valid_requests_unchanged(merchant_http):
@@ -497,3 +512,156 @@ def test_merchant_unsupported_methods_check_origin_first(merchant_http, path):
     assert response.getheader("Content-Type") == "application/json"
     assert response.getheader("Allow") is None
     assert json.loads(response.read())["error"]
+
+
+@pytest.mark.parametrize("budget,hours,message", [
+    (1000000001, 24, "budget must be between 1 and 1000000000 INR (got 1000000001)"),
+    (100, 721, "hours must be between 1 and 720 (got 721)"),
+])
+def test_initialize_refuses_excessive_bounds_before_transaction(monkeypatch, budget, hours, message):
+    def unreachable():
+        pytest.fail("rejected bounds reached the transaction")
+
+    monkeypatch.setattr(merchant, "transaction", unreachable)
+    with pytest.raises(ValueError) as caught:
+        merchant.initialize({"A1": {"category": "office"}}, budget, ["office"], [], hours)
+    assert str(caught.value) == message
+
+
+def test_initialize_accepts_both_maximum_bounds(tmp_path, monkeypatch):
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path))
+    monkeypatch.setattr(merchant.server, "CATALOG", {})
+    before = time.time()
+    merchant.initialize({"A1": {"category": "office"}}, 1000000000, ["office"], [], 720)
+    after = time.time()
+    with merchant.transaction():
+        mission, = merchant.store.missions().values()
+    assert mission["budget_paise"] == 100_000_000_000
+    assert int(before + 720 * 3600) <= mission["expires_at"] <= int(after + 720 * 3600)
+
+
+def test_changed_snapshot_reports_price(monkeypatch, capsys, tmp_path):
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(merchant.server, "CATALOG", {})
+    path = write_catalog(tmp_path)
+    merchant.initialize(sources.local(path), 1000, ["office"], [], 24)
+    write_catalog(tmp_path, CATALOG.replace("1500,3", "1600,3"))
+    err = run_main(monkeypatch, capsys, tmp_path, "csv", path, "--allow", "office")
+    assert "SKU 'A1': price INR 15.00 -> INR 16.00" in err
+
+
+@pytest.fixture
+def snapshot_products(monkeypatch, tmp_path):
+    monkeypatch.setenv("SELLABLE_HOME", str(tmp_path / "data"))
+    monkeypatch.setattr(merchant.server, "CATALOG", {})
+    return sources.local(write_catalog(tmp_path))
+
+
+def test_snapshot_reports_catalog_and_policy(snapshot_products):
+    products = snapshot_products
+    merchant.initialize(products, 1000, ["office"], ["electronics"], 24)
+    changed = {
+        "A1": dict(products["A1"], stock=2, name="New Desk"),
+        "C1": dict(products["B1"]),
+    }
+    with pytest.raises(ValueError) as caught:
+        merchant.initialize(changed, 2000, ["electronics"], ["office"], 48)
+    message = str(caught.value)
+    for detail in (
+        "Removed SKU 'B1'",
+        "Added SKU 'C1'",
+        "SKU 'A1': stock 3 -> 2; name changed",
+        "budget INR 1000 -> INR 2000",
+        "allowed categories ['office'] -> ['electronics']",
+        "forbidden categories ['electronics'] -> ['office']",
+        "hours 24 -> 48",
+    ):
+        assert detail in message
+
+
+def test_legacy_snapshot_migrates_only_on_match(snapshot_products):
+    products = snapshot_products
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    with merchant.transaction() as db:
+        fingerprint, = db.execute("SELECT hash FROM snapshot").fetchone()
+        missions = merchant.store.missions()
+        # Recreate the exact old schema in this test's temporary database.
+        db.execute("DROP TABLE snapshot")
+        db.execute("CREATE TABLE snapshot(hash TEXT PRIMARY KEY)")
+        db.execute("INSERT INTO snapshot VALUES(?)", (fingerprint,))
+    changed = dict(products, A1=dict(products["A1"], price_paise=1600))
+    with pytest.raises(ValueError) as caught:
+        merchant.initialize(changed, 1000, ["office"], [], 24)
+    assert str(caught.value) == merchant._SNAPSHOT_ERROR
+    with merchant.transaction() as db:
+        assert [row[1] for row in db.execute("PRAGMA table_info(snapshot)")] == ["hash"]
+        assert db.execute("SELECT hash FROM snapshot").fetchone() == (fingerprint,)
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    with merchant.transaction() as db:
+        saved = db.execute("SELECT hash, config FROM snapshot").fetchone()
+        assert saved[0] == fingerprint
+        assert json.loads(saved[1]) == [products, 1000, ["office"], [], 24]
+    with pytest.raises(ValueError, match="price INR 15.00 -> INR 16.00"):
+        merchant.initialize(changed, 1000, ["office"], [], 24)
+    assert merchant.server.CATALOG is products
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    with merchant.transaction() as db:
+        assert db.execute("SELECT hash, config FROM snapshot").fetchone() == saved
+        assert merchant.store.missions() == missions
+
+
+@pytest.mark.parametrize("missing", ["key", "mission"])
+def test_snapshot_missing_state_has_own_error(snapshot_products, missing):
+    products = snapshot_products
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    with merchant.transaction() as db:
+        saved = db.execute("SELECT hash, config FROM snapshot").fetchone()
+        if missing == "mission":
+            db.execute("DELETE FROM records WHERE kind = ?", ("missions.json",))
+    if missing == "key":
+        (merchant.store.home() / "key").unlink()
+    with pytest.raises(ValueError, match="Merchant state missing"):
+        merchant.initialize(products, 1000, ["office"], [], 24)
+    with merchant.transaction() as db:
+        assert db.execute("SELECT hash, config FROM snapshot").fetchone() == saved
+
+
+def test_snapshot_reports_ten_changes_and_omitted_count(snapshot_products):
+    products = snapshot_products
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    changed = dict(products, **{f"Z{i:02}": products["A1"] for i in range(12)})
+    with pytest.raises(ValueError) as caught:
+        merchant.initialize(changed, 1000, ["office"], [], 24)
+    details = str(caught.value).splitlines()[1:]
+    assert details == [f"Added SKU 'Z{i:02}'" for i in range(10)] + ["and 2 more"]
+
+
+def test_snapshot_escapes_untrusted_identifiers_and_categories(snapshot_products):
+    products = snapshot_products
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    sku = "X\n\x1b[31m"
+    category = "other\n\x1b[31m"
+    changed = dict(products)
+    changed[sku] = dict(products["A1"], category=category)
+    with pytest.raises(ValueError) as caught:
+        merchant.initialize(changed, 1000, [category], [], 24)
+    message = str(caught.value)
+    assert repr(sku) in message and repr(category) in message
+    assert "\x1b" not in message
+    assert len(message.splitlines()) == 3
+
+
+def test_snapshot_bad_saved_json_never_overrides_hash(snapshot_products):
+    products = snapshot_products
+    merchant.initialize(products, 1000, ["office"], [], 24)
+    changed = dict(products, A1=dict(products["A1"], price_paise=1600))
+    misleading = json.dumps([changed, 1000, ["office"], [], 24], sort_keys=True)
+    with merchant.transaction() as db:
+        db.execute("UPDATE snapshot SET config = ?", (misleading,))
+        saved = db.execute("SELECT hash, config FROM snapshot").fetchone()
+    with pytest.raises(ValueError) as caught:
+        merchant.initialize(changed, 1000, ["office"], [], 24)
+    assert str(caught.value) == merchant._SNAPSHOT_ERROR
+    with merchant.transaction() as db:
+        assert db.execute("SELECT hash, config FROM snapshot").fetchone() == saved
+    merchant.initialize(products, 1000, ["office"], [], 24)

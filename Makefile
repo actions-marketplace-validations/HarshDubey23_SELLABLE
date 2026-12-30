@@ -45,8 +45,9 @@ ci:
 	pytest -q
 	ruff check .
 	mypy --strict apps/api/gateway/
+	mypy --config-file= --ignore-missing-imports mcp_server/
 	python scripts/verify_readme.py
-	python scripts/final_verify.py --strict
+	python scripts/final_verify.py --strict --pytest-already-passed
 
 smoke:
 	@echo "== 8 curl verifications ==" && bash scripts/smoke.sh

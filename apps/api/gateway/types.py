@@ -12,6 +12,13 @@ class Decision(StrEnum):
 
 @dataclass(frozen=True)
 class Mission:
+    """Signed spending mission.
+
+    Note: `_paise` fields retain their names for backwards compatibility and
+    hold integer minor units in the mission's currency (INR when `currency`
+    is None).
+    """
+
     mission_id: str
     intent: str
     budget_paise: int
@@ -21,6 +28,9 @@ class Mission:
     expires_at: int            # unix seconds
     signature: str = ""
     max_item_price_paise: int | None = None  # per-unit cap; None => no cap
+    # Signed here but enforced by the MCP server after APPROVE: a basket at or over it needs a person.
+    confirm_over_paise: int | None = None
+    currency: str | None = None  # ISO 4217 uppercase code; None => INR (omitted from legacy signatures)
 
 
 @dataclass(frozen=True)
@@ -59,10 +69,11 @@ class Verdict:
 def signed_fields(mission: Mission) -> dict[str, object]:
     """The fields a mission signature covers. Signer and verifier must both use this.
 
-    An absent cap is left out, so missions signed before the cap existed still verify.
+    An absent optional field is left out, so missions signed before it existed still verify.
     """
+    optional = ("max_item_price_paise", "confirm_over_paise", "currency")
     return {k: v for k, v in vars(mission).items()
-            if k != "signature" and not (k == "max_item_price_paise" and v is None)}
+            if k != "signature" and not (k in optional and v is None)}
 
 
 def canonical_json(obj: object) -> str:
